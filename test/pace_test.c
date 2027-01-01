@@ -5,6 +5,7 @@
 #include <stdlib.h>
 
 #define FRAMES 20000
+#define LONGEST (16683 * 5 / 4) /* where mcd_pace_release goes back by a frame */
 static int64_t noise(int64_t range) { return range ? rand() % (2 * range + 1) - range : 0; }
 /* Share of host frames that do not get exactly one step, in percent. */
 static double uneven(bool paced, int64_t phase, int64_t jitter, double drift, int64_t host_period, int64_t *delay) {
@@ -38,8 +39,8 @@ int main(void) {
     for (int64_t phase = 0; phase < 16683; phase += 500) {
         int64_t delay;
         double after = uneven(true, phase, 3000, 0, 16683, &delay);
-        if (after >= 1 || delay > 18000) printf("phase %lld: %.2f%% delay %lld\n", (long long)phase, after, (long long)delay);
-        assert(after < 1 && delay <= 18000);
+        if (after >= 1 || delay > LONGEST) printf("phase %lld: %.2f%% delay %lld\n", (long long)phase, after, (long long)delay);
+        assert(after < 1 && delay <= LONGEST);
     }
     /* Slightly different clocks: a whole frame is skipped now and then, never many in a row. */
     assert(uneven(true, 0, 3000, 2, 16683, NULL) < 1);
