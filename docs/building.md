@@ -14,6 +14,9 @@ make check              # tests without a console or the game
 
 If the tools are elsewhere, add `PS5_SDK=/path/to/sdk`, `LLVM_CONFIG=/path/to/llvm-config` or `STUB_LD=/path/to/ld.lld`.
 
+The tests shorten long waits. On a slow computer use `make check TEST_HANDSHAKE_MS=800`. Some need two local network addresses and are
+skipped without them.
+
 `make host-patch-check RAW_IMAGE=FILE` and `test/patcher_test.c` compare the patches with a memory image of the game. It is not
 included, and we cannot give it to you.
 

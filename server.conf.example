@@ -9,10 +9,9 @@ host_patches=true
 # Remove the line if you opened them by hand, or do not want this.
 port_map=auto
 
-# md2.ps5.pw is the live community server, also built into the payload. It is what connects friends by party code and finds games with strangers. Several names are
-# separated by commas. Empty: playing alone still works, party codes and matchmaking do not.
+# md2.ps5.pw is the live community server, also built into the payload. It connects friends by party
+# code and finds games with strangers. Several names are separated by commas. Empty: playing alone
+# still works, party codes and matchmaking do not.
 tracker=md2.ps5.pw
 
-# mode=offline switches all online parts off and keeps the game from connecting to anything.
-# It needs host_patches=false, and no port_map or tracker.
-#mode=offline
+# For playing alone with offline heroes there is an offline mode, see docs/technical.md.

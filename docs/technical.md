@@ -16,7 +16,23 @@ Console A (host)                         Console B, C, D
 - **The tracker** ([mcd2-directory](https://github.com/bizkut/mcd2-directory)) tells a friend where the host of an id is, and suggests
   strangers to each other. It sees the address of a console, for matchmaking level, story progress and difficulty, and for its front page the
   number of players, whether the game is public, and the area.
-- **When the host leaves**, a console that was named in advance takes over the party with the same code.
+
+## Parties and hosting
+
+- **By code:** only who has the code can join, at most four players. The party setting "Anyone can join" of the game is ignored.
+- **Matchmaking:** running public games come first, then other players who search. It prefers players at the same point of the story, then the same
+  difficulty, a similar level and the same country, and accepts more difference the longer it takes. A game on Low is only offered to
+  players on Low. After 105 seconds without a result the player gets an own public game that others can join.
+- **Who hosts when two search:** the one who can be reached. If both can, the one who is not on Low, else the one less far in the story.
+- **When the host leaves or is silent for 30 seconds:** a console that the host named in advance takes over the party with the same code.
+  Everybody returns to camp, after the last save or 8 seconds at most. With two or more players left, the next mission starts by itself 8
+  seconds later, as soon as all are connected.
+- **Level scaling** is the game's own: it uses the average threat level of the group (level / 5, rounded up).
+
+## Preparing the game
+
+About 20 seconds after the start, when the game has loaded its first world, the payload writes its changes into the game's memory. It
+does this once per start of the game, and again after every restart.
 
 The addresses in `src/patcher.c` and `src/host_patch.c` belong to version 01.100.100. The payload compares the game with them first and
 writes nothing into any other version. On newer firmware the normal way to write into another process does not work;
@@ -47,11 +63,23 @@ contains applies, except for `tracker`. So start from [`server.conf.example`](..
 | `host_patches` | `true` | Allow this console to host. |
 | `port_map` | `auto` | `auto`, the router's address, or leave it out. |
 | `tracker` | `md2.ps5.pw` | One or more servers, separated by commas, tried in this order. The live community server also applies when the line is missing. Empty (`tracker=`): no server, so neither party codes nor matchmaking. |
-| `mode` | `lan` | `offline` turns all online parts off. Needs `host_patches=false` and no `port_map` or `tracker`. |
+| `mode` | `lan` | `offline`: for playing alone with offline heroes. See below. |
 | `data_dir` | `/data/mcd2-server` | Where heroes and the identity of this console are. |
 | `advertise` | | LAN address of this console; only for fixed pairs. |
 | `peer` | | Fixed pair without a tracker: `ID,https://ADDRESS:PORT,KEY`, or `ID,guest,KEY` for a guest without a fixed address. `KEY` is 64 hexadecimal digits, the same on both consoles. `ID` is the `id` in the other console's `identity.json`. |
 | `dial` | `false` | This console only connects to others; for a fixed pair over the Internet. |
+
+### Offline mode
+
+For playing alone with offline heroes, without any of our online parts. The payload blocks the game's outgoing connections that we know of. This
+is the whole `server.conf`:
+
+```
+bind=127.0.0.1
+patch=true
+host_patches=false
+mode=offline
+```
 
 Never publish `identity.json` or a `server.conf` with keys.
 
