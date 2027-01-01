@@ -9,7 +9,7 @@ players. It works without the official servers.
 
 ## What you need
 
-- A jailbroken PS5 that can load payloads (`.elf` files)
+- A jailbroken PS5 with a payload loader (port 9021)
 - Minecraft Dungeons II (`PPSA16064`), version **01.100.100**
 
 **You do not need** a PSN account, PlayStation Plus or a Microsoft account, and you **do not have to fake-activate** your PS5 account.
@@ -18,15 +18,26 @@ Tested on firmware **5.50** and **13.60**. Others may work; please tell us.
 
 ## Start
 
+**The easy way: the launcher**
+
+1. **Install** the [Minecraft Dungeons II Online Launcher](https://github.com/bizkut/mcd2-launcher#install), from there or from ProsperoStore.
+2. **Jailbreak** your PS5 as usual.
+3. **Open the launcher** on the home screen. It starts mcd2-server and then the game.
+4. Wait at the title screen for the message **"The game is ready"**. It takes about half a minute.
+5. Create your online hero as described below.
+
+From then on, always start the game with the launcher.
+
+**Or by hand**
+
 1. **Download** `mcd2-server.elf` from the [latest release](https://github.com/bizkut/mcd2-multiplayer/releases/latest).
 2. **Jailbreak** your PS5 as usual.
 3. **Load** `mcd2-server.elf` the way you load other payloads. A message says that mcd2-server is running.
-4. **Start the game** and wait at the title screen for the message **"The game is ready"**. It takes about half a minute.
-5. Create your online hero as described below.
-
-The payload already knows the live community server **md2.ps5.pw**, so there is nothing to set up.
+4. **Start the game** and continue with step 4 above.
 
 You load the payload once after each restart of the PS5. It waits in the background and gets the game ready each time you start it.
+
+The payload already knows the live community server **md2.ps5.pw**, so there is nothing to set up.
 
 ## Create an online hero
 
