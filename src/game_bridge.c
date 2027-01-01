@@ -6,6 +6,7 @@
 #include "transport.h"
 #include "host_patch.h"
 #include "tunnel.h"
+#include "pace.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -15,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 #include "mbedtls/platform_util.h"
 
@@ -198,6 +200,25 @@ static bool drain(int fd, unsigned char *buf, size_t cap) {
     }
     return false;
 }
+/* Host: packets of the guest that wait for the right moment of the game's frame, see pace.h. */
+#define HELD 32
+#define PACE_LOG_US 60000000
+struct held { int64_t at; size_t n; unsigned char data[MCD_DTLS_PAYLOAD_MAX]; };
+struct waiting { struct held *list; unsigned first, count; mcd_pace pace; int64_t log_at, slowest_check; };
+static int64_t now_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+static void hand_over(struct slot *s, uint64_t epoch, uint64_t revision, int proxy, struct waiting *w, bool all) {
+    while (w->count && (all || w->list[w->first].at - now_us() < 1000)) {
+        struct held *h = &w->list[w->first];
+        pthread_mutex_lock(&mu);
+        if (forwarding(s, epoch, revision)) (void)send(proxy, h->data, h->n, 0);
+        pthread_mutex_unlock(&mu);
+        w->first = (w->first + 1) % HELD; --w->count;
+    }
+}
 /* The console that cannot be reached always sends first: this opens its router for the
  * answer. The guest answers whoever knows the identity of this session; whether it really
  * is the host is then up to DTLS. */
@@ -239,7 +260,10 @@ static void *worker_main(void *arg) {
     unsigned char buf[1400];
     int64_t attempts_at = 0, last_authenticated = 0, opener_at = 0;
     unsigned attempts = 0;
+    struct waiting waiting = {0};
     if (!client) {
+        waiting.list = malloc(HELD * sizeof(*waiting.list));
+        if (!waiting.list) goto finished;
         proxy = udp((struct in_addr){ .s_addr = htonl(0x7f000001u) }, 0);
         if (proxy < 0 || connect(proxy, (struct sockaddr *)&local, sizeof(local))) goto finished;
         pthread_mutex_lock(&mu); s->proxy_port = local_port(proxy); pthread_mutex_unlock(&mu);
@@ -276,7 +300,17 @@ static void *worker_main(void *arg) {
         authenticated = true; last_authenticated = mcd_deadline(0);
     }
     for (;;) {
-        if (!client) check_coverage(epoch, native_port);
+        if (!client) {
+            /* This takes a while: leave it to a worker without a guest unless none does it in time. */
+            pthread_mutex_lock(&mu);
+            bool mine = !dtls || mcd_deadline(0) >= bridge.coverage_until + COVERAGE_MS / 2;
+            pthread_mutex_unlock(&mu);
+            if (mine) {
+                int64_t from = now_us();
+                check_coverage(epoch, native_port);
+                if (now_us() - from > waiting.slowest_check) waiting.slowest_check = now_us() - from;
+            }
+        }
         pthread_mutex_lock(&mu);
         bool running = bridge.running && bridge.epoch == epoch;
         bool valid = current(s, epoch, revision);
@@ -302,7 +336,13 @@ static void *worker_main(void *arg) {
         }
         if (repin && drain(proxy, buf, sizeof(buf))) repin = false;
         struct pollfd fds[2] = { { .fd = net, .events = POLLIN }, { .fd = proxy, .events = POLLIN } };
-        int rc = poll(fds, 2, 10);
+        int wait = 10;
+        if (waiting.count) {
+            hand_over(s, epoch, revision, proxy, &waiting, false);
+            int64_t left = waiting.count ? (waiting.list[waiting.first].at - now_us()) / 1000 : 10;
+            wait = left < 0 ? 0 : left < 10 ? (int)left : 10;
+        }
+        int rc = poll(fds, 2, wait);
         if (rc < 0 && errno == EINTR) continue;
         if (rc < 0 || (fds[0].revents & POLLNVAL) || (fds[1].revents & POLLNVAL)) break;
         if (fds[0].revents & POLLERR) socket_error(net);
@@ -390,13 +430,26 @@ static void *worker_main(void *arg) {
             if (forwarding(s, epoch, revision) && allow(&incoming, (size_t)n) &&
                 (!client || (pinned && s->sender_revision == sender_revision))) {
                 if (client) (void)sendto(proxy, buf, (size_t)n, 0, (struct sockaddr *)&local, sizeof(local));
-                else (void)send(proxy, buf, (size_t)n, 0);
+                else if (waiting.count < HELD) {
+                    struct held *h = &waiting.list[(waiting.first + waiting.count++) % HELD];
+                    h->at = mcd_pace_release(&waiting.pace, now_us()); h->n = (size_t)n; memcpy(h->data, buf, h->n);
+                }
             }
             pthread_mutex_unlock(&mu);
+            if (!client) {
+                hand_over(s, epoch, revision, proxy, &waiting, waiting.count == HELD);
+                if (now_us() >= waiting.log_at) {
+                    if (waiting.pace.locked)
+                        mcd_log("bridge", "even pace port=%u hold=%d us frame=%d us slowest check=%d us", (unsigned)public_port,
+                                (int)waiting.pace.hold, (int)waiting.pace.period, (int)waiting.slowest_check);
+                    waiting.log_at = now_us() + PACE_LOG_US; waiting.slowest_check = 0;
+                }
+            }
         }
         if ((fds[1].revents & POLLIN) && !repin) {
             struct sockaddr_in from = {0};
             ssize_t n = packet(proxy, buf, MCD_DTLS_PAYLOAD_MAX, &from, false);
+            if (n > 0 && !client) mcd_pace_frame(&waiting.pace, now_us());
             if (n <= 0 || (client && (from.sin_family != AF_INET || from.sin_addr.s_addr != htonl(0x7f000001u) ||
                 (pinned && !same_endpoint(&from, &local))))) continue;
             pthread_mutex_lock(&mu);
@@ -409,6 +462,7 @@ static void *worker_main(void *arg) {
         }
         continue;
 reset:
+        waiting.count = 0; waiting.pace = (mcd_pace){0};
         wipe(&attempt, sizeof(attempt)); mcd_dtls_free(dtls); dtls = NULL;
         if (net >= 0) close(net); net = -1;
         pthread_mutex_lock(&mu);
@@ -418,6 +472,7 @@ reset:
         if (client) break;
     }
 finished:
+    free(waiting.list);
     wipe(&attempt, sizeof(attempt)); mcd_dtls_free(dtls);
     if (net >= 0) close(net);
     pthread_mutex_lock(&mu);

@@ -37,6 +37,11 @@ mcd_host_stubs:
 .set create_subsystem, 0x03a27b30
 .set controller_iterator, 0x03af5fb0
 .set resolve_weak_object, 0x008c9090
+.set attacker_owner, 0x055bf630
+.set add_checkpoint, 0x05124a80
+.set object_world, 0x02e67be0
+.set item_actor_class, 0x054cc1b0
+.set set_hidden_in_game, 0x03185de0
 .set admission_kind, 0x0af13d38
 .set controller_local_player, 0x0377da50
 .set excluded_local_player, 0x04483400
@@ -172,6 +177,49 @@ save_original:
     ret
 .endm
 
+.org 0x180
+/* Only the party leader lights a checkpoint, and the game stores it for that player alone, so
+ * "reset to checkpoint" sent guests to where they joined. Store it for every player.
+ * RDI = CheckpointInfo, ESI = the leader's player id, RDX = the place. */
+checkpoint_for_all:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov rbx, rdi
+    mov r15, rdx
+    game_call add_checkpoint
+    mov rdi, rbx
+    game_call object_world
+    test rax, rax
+    jz .Lcheckpoint_done
+    mov rax, qword ptr [rax + 0x1b0]
+    test rax, rax
+    jz .Lcheckpoint_done
+    mov r12, qword ptr [rax + 0x2c0]
+    movsxd r13, dword ptr [rax + 0x2c8]
+    xor r14d, r14d
+.Lcheckpoint_next:
+    cmp r14, r13
+    jge .Lcheckpoint_done
+    mov rax, qword ptr [r12 + r14*8]
+    inc r14
+    test rax, rax
+    jz .Lcheckpoint_next
+    mov esi, dword ptr [rax + 0x2ac]
+    mov rdi, rbx
+    mov rdx, r15
+    game_call add_checkpoint
+    jmp .Lcheckpoint_next
+.Lcheckpoint_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
 .org 0x200
 login_filter on_login, login_continue
 
@@ -208,6 +256,56 @@ login_filter on_login, login_continue
 key_remove_filter remove_owner, 0x04e952d6
 .org 0x300
 key_remove_filter remove_client_owner, 0x04eb30b6
+
+.org 0x340
+/* A dedicated server sends a damage number to the player who did the damage; everybody else
+ * shows it only on the own screen. RDI = attacker. True for a remote guest, and for what fights
+ * for one. The guest's own console asks too, and must get "no" to show what it received. */
+damage_number_remote:
+    push r14
+    mov r14, rdi
+    call actor_message_remote
+    test al, al
+    jnz .Ldamage_done
+    mov rdi, r14
+    game_call attacker_owner
+    test rax, rax
+    jz .Ldamage_done
+    mov rdi, rax
+    game_call resolve_weak_object
+    mov rdi, rax
+    call actor_message_remote
+.Ldamage_done:
+    pop r14
+    ret
+
+.org 0x390
+/* Loot belongs to one hero, but the host's world holds the loot of everybody and drew it all.
+ * A dedicated server skips the picture of an item; answer true here for the loot of a hero who
+ * plays on another console. Every hero on this console (couch co-op) keeps the picture.
+ * RDI = an actor. */
+guest_item:
+    push rbx
+    mov rbx, rdi
+    test rdi, rdi
+    jz .Lguest_item_no
+    game_call item_actor_class
+    mov rcx, qword ptr [rbx + 0x10]
+    movsxd rdx, dword ptr [rax + 0x38]
+    cmp edx, dword ptr [rcx + 0x38]
+    jg .Lguest_item_no
+    mov rcx, qword ptr [rcx + 0x30]
+    add rax, 0x30
+    cmp qword ptr [rcx + rdx * 8], rax
+    jne .Lguest_item_no
+    mov rdi, qword ptr [rbx + 0x158]
+    call actor_message_remote
+    pop rbx
+    ret
+.Lguest_item_no:
+    xor eax, eax
+    pop rbx
+    ret
 
 .org 0x400
 /* Keep every local menu hero on Logout; only remote keys may be removed. */
@@ -414,6 +512,43 @@ mcd_host_admission_error:
 admission_error:
     .short 'M','C','D',':',' ','a','d','m','i','s','s','i','o','n',' ','d','e','n','i','e','d',0
 .section .text
+
+.org 0x6e0
+/* Calls 0x525df38 and 0x525eac5: the drop effect and the glow of an item. RDI = effect manager,
+ * RSI = the item. For the loot of a guest, as above, skip them and hide what is attached: a server
+ * makes the model too. This flag of a component stays on this console and does not touch pickup. */
+guest_item_effect:
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push r8
+    push r9
+    sub rsp, 8
+    mov rdi, rsi
+    call guest_item
+    test al, al
+    jnz .Leffect_skip
+    add rsp, 8
+    pop r9
+    pop r8
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    mov rax, qword ptr [rdi]
+    jmp qword ptr [rax + 0x308]
+.Leffect_skip:
+    mov rdi, qword ptr [rsp + 0x28]
+    mov rdi, qword ptr [rdi + 0x1b8]
+    test rdi, rdi
+    jz .Leffect_done
+    mov esi, 1
+    mov edx, 2
+    game_call set_hidden_in_game
+.Leffect_done:
+    add rsp, 0x38
+    ret
 
 .org 0x780
 /* Player-key constructor: remote controllers lack a ULocalPlayer. Return
@@ -634,15 +769,14 @@ replay_end:
     ret
 
 .org 0xa20
-/* "Item enchanted" and "item purchased" go to the acting player's PlayerState
+/* "Item enchanted" and "item purchased" go to the acting player's controller
  * only on a dedicated server; otherwise only the host's own world hears them.
  * R15 = the player's pawn. Answer true for a remote guest; a local player
- * already gets the message from the world. */
+ * already gets the message from the world. Ask for the owner of the pawn: its
+ * controller (+0x2d8) has no owner itself. */
 item_message_remote:
     sub rsp, 8
-    mov rdi, qword ptr [r15 + 0x2d8]
-    test rdi, rdi
-    jz .Litem_no
+    mov rdi, r15
     game_call state_player_controller
     test rax, rax
     jz .Litem_no

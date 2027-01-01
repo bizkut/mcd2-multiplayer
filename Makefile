@@ -106,7 +106,11 @@ build/pagewalk-test: test/pagewalk_test.c src/pagewalk.h
 build/keys-test: test/keys_test.c src/keys.c src/util.c src/os_random.c vendor/cjson/cJSON.c $(MBED_SOURCES) $(UNIT_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(UNIT_FLAGS) $(filter %.c,$^) -lm -o $@
-unit-check: build/characters-test build/party-test build/login-test build/pagewalk-test build/keys-test
+build/pace-test: test/pace_test.c src/pace.h
+	@mkdir -p $(@D)
+	$(CC) $(UNIT_FLAGS) $< -o $@
+unit-check: build/pace-test build/characters-test build/party-test build/login-test build/pagewalk-test build/keys-test
+	./build/pace-test
 	./build/keys-test
 	./build/pagewalk-test
 	./build/characters-test
@@ -125,7 +129,7 @@ build/secure-rng-test: $(SECURE_TEST_INPUTS) src/abuse.c src/abuse.h
 	$(CC) $(UNIT_FLAGS) -DMCD_OS_RANDOM_TEST $(filter %.c,$^) -o $@
 secure-rng-check: build/secure-rng-test
 	./build/secure-rng-test
-GAME_BRIDGE_TEST_INPUTS = test/game_bridge_test.c src/game_bridge.c src/game_bridge.h src/secure.c src/secure.h src/transport.h src/mcd.h src/host_patch.h src/os_random.c src/os_random.h src/abuse.c src/abuse.h src/util.c vendor/cjson/cJSON.c vendor/cjson/cJSON.h $(MBED_SOURCES)
+GAME_BRIDGE_TEST_INPUTS = test/game_bridge_test.c src/game_bridge.c src/game_bridge.h src/pace.h src/secure.c src/secure.h src/transport.h src/mcd.h src/host_patch.h src/os_random.c src/os_random.h src/abuse.c src/abuse.h src/util.c vendor/cjson/cJSON.c vendor/cjson/cJSON.h $(MBED_SOURCES)
 build/game-bridge-test: $(GAME_BRIDGE_TEST_INPUTS)
 	@mkdir -p $(@D)
 	$(CC) $(UNIT_FLAGS) $(filter %.c,$^) -lm -o $@

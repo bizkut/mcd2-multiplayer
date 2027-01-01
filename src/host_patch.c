@@ -437,6 +437,20 @@ int mcd_host_patches_prepare(mcd_host_patch_add add) {
     static const unsigned char threat[5] = {0xe8,0xd7,0xf2,0x7b,0xfe};
     if (branch(add, 0x56244a4, STUB_BASE + 0x80, level_up, 5, 0xe8) ||
         branch(add, 0x56a1854, STUB_BASE + 0x80, threat, 5, 0xe8)) return -1;
+    static const unsigned char damage_number[5] = {0xe8,0x55,0x3d,0x7b,0xfe};
+    if (branch(add, 0x56acdd6, STUB_BASE + 0x340, damage_number, 5, 0xe8)) return -1;
+    static const unsigned char checkpoint[5] = {0xe8,0x3b,0x11,0x00,0x00};
+    if (branch(add, 0x5123940, STUB_BASE + 0x180, checkpoint, 5, 0xe8)) return -1;
+    /* The picture of a typed actor (four callers), then the drop effect and the glow. */
+    static const unsigned char picture[4][5] = {{0xe8,0x6e,0xb3,0xe5,0xfe}, {0xe8,0xe3,0xab,0xe5,0xfe},
+                                                {0xe8,0xf1,0xa8,0xe5,0xfe}, {0xe8,0x35,0xa7,0xe5,0xfe}};
+    static const uintptr_t picture_at[4] = {0x50057bd, 0x5005f48, 0x500623a, 0x50063f6};
+    for (size_t i = 0; i < 4; i++)
+        if (branch(add, picture_at[i], STUB_BASE + 0x390, picture[i], 5, 0xe8)) return -1;
+    static const unsigned char drop[6] = {0xff,0x90,0x08,0x03,0x00,0x00};
+    static const unsigned char glow[7] = {0x41,0xff,0x92,0x08,0x03,0x00,0x00};
+    if (branch(add, 0x525df38, STUB_BASE + 0x6e0, drop, 6, 0xe8) ||
+        branch(add, 0x525eac5, STUB_BASE + 0x6e0, glow, 7, 0xe8)) return -1;
 
     /* Preserve native PreLoginAsync and all its error/version checks. Its two
        native address-format calls alone must include the peer proxy port. */
