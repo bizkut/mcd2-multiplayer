@@ -140,7 +140,7 @@ void mcd_notify(const char *text) {
     notification *n = calloc(1, sizeof(*n));
     if (!n) return;
     /* Other payloads show messages too. */
-    snprintf(n->message, sizeof(n->message), "Minecraft Dungeons 2 Online\n%s", text);
+    snprintf(n->message, sizeof(n->message), "Minecraft Dungeons II Online\n%s", text);
     sceKernelSendNotificationRequest(0, n, sizeof(*n), 0);
     free(n);
 #endif
