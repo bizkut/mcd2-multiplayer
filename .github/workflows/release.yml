@@ -8,6 +8,7 @@ on:
 permissions:
   contents: read
 env:
+  LLVM_CONFIG: /usr/bin/llvm-config-19
   SDK_VERSION: v0.50
   SDK_SHA256: 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
 jobs:
@@ -33,7 +34,7 @@ jobs:
         run: make check tunnel-check CC=clang-19
       - name: Build
         run: |
-          make release LLVM_CONFIG=/usr/bin/llvm-config-19
+          make release
           cd dist && sha256sum mcd2-server.elf > SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
