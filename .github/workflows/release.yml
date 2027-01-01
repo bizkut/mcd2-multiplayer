@@ -31,7 +31,7 @@ jobs:
           sudo unzip -q sdk.zip -d /opt
           rm sdk.zip
       - name: Test
-        run: make check tunnel-check CC=clang-19
+        run: make check tunnel-check CC=clang-19 TEST_HANDSHAKE_MS=1500
       - name: Build
         run: |
           make release

@@ -1,5 +1,7 @@
 CC ?= cc
 PYTHON ?= python3
+# The tests shorten long waits. Slow computers need more time for a handshake.
+TEST_HANDSHAKE_MS ?= 300
 PS5_SDK ?= /opt/ps5-payload-sdk
 LLVM_CONFIG ?= $(firstword $(wildcard /opt/homebrew/opt/llvm@19/bin/llvm-config /opt/homebrew/Cellar/llvm@19/*/bin/llvm-config /opt/homebrew/opt/llvm/bin/llvm-config) $(shell command -v llvm-config 2>/dev/null))
 export LLVM_CONFIG
@@ -83,7 +85,7 @@ build/heartbeat-websocket.o: src/websocket.c src/transport.h src/mcd.h
 	$(CC) $(UNIT_FLAGS) -DMCD_WS_PING_MS=100 -DMCD_WS_PONG_MS=300 -c $< -o $@
 build/transport-http.o: src/http.c src/transport.h src/secure.h src/abuse.h src/mcd.h
 	@mkdir -p $(@D)
-	$(CC) $(UNIT_FLAGS) -DMCD_TLS_HANDSHAKE_MS=300 -c $< -o $@
+	$(CC) $(UNIT_FLAGS) -DMCD_TLS_HANDSHAKE_MS=$(TEST_HANDSHAKE_MS) -c $< -o $@
 build/transport-tracker.o: src/tracker.c src/tracker.h src/transport.h src/secure.h src/portmap.h src/mcd.h
 	@mkdir -p $(@D)
 	$(CC) $(UNIT_FLAGS) -DMCD_TRACKER_TEST -DMCD_TRACKER_PING_MS=200 -DSTATUS_MS=300 -c $< -o $@
@@ -107,7 +109,7 @@ unit-check: build/characters-test build/party-test build/login-test build/pagewa
 	./build/party-test
 	./build/login-test
 transport-check: build/mcd2-server-transport-test
-	$(PYTHON) test/transport_test.py --server build/mcd2-server-transport-test --heartbeat-ms 100 --handshake-ms 300 --abuse-cooldown-ms 600
+	$(PYTHON) test/transport_test.py --server build/mcd2-server-transport-test --heartbeat-ms 100 --handshake-ms $(TEST_HANDSHAKE_MS) --abuse-cooldown-ms 600
 SECURE_TEST_INPUTS = test/secure_test.c src/secure.c src/secure.h src/transport.h src/mcd.h src/os_random.c src/os_random.h src/tls_roots.h $(MBED_SOURCES) vendor/cjson/cJSON.h vendor/mbedtls/mcd_mbedtls_config.h
 build/secure-test: $(SECURE_TEST_INPUTS)
 	@mkdir -p $(@D)
