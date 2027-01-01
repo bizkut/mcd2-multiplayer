@@ -16,7 +16,7 @@ HOST_STUB_BASE = 0x0828e800
 HOST_RODATA_BASE = 0x0af13d40
 MBED_SOURCES = $(addprefix vendor/mbedtls/library/,sha1.c md5.c base64.c constant_time.c platform_util.c aes.c gcm.c cipher.c cipher_wrap.c md.c sha256.c ssl_tls.c ssl_msg.c ssl_ciphersuites.c ssl_client.c ssl_tls12_client.c ssl_tls12_server.c ssl_cookie.c \
   asn1parse.c asn1write.c bignum.c bignum_core.c bignum_mod.c bignum_mod_raw.c chacha20.c chachapoly.c ecdh.c ecdsa.c ecp.c ecp_curves.c ecp_curves_new.c oid.c pk.c pk_ecc.c pk_wrap.c pkcs5.c pkparse.c poly1305.c rsa.c rsa_alt_helpers.c sha512.c x509.c x509_crt.c)
-SOURCES = src/main.c src/config.c src/util.c src/keys.c src/http.c src/websocket.c src/login.c src/characters.c src/peer.c src/party.c src/patcher.c src/host_patch.c src/secure.c src/os_random.c src/abuse.c src/stun.c src/portmap.c src/tracker.c src/match.c src/tunnel.c vendor/kcp/ikcp.c src/game_bridge.c vendor/cjson/cJSON.c $(MBED_SOURCES)
+SOURCES = src/main.c src/config.c src/util.c src/keys.c src/http.c src/websocket.c src/login.c src/characters.c src/peer.c src/party.c src/patcher.c src/host_patch.c src/secure.c src/os_random.c src/abuse.c src/stun.c src/portmap.c src/tracker.c src/match.c src/tunnel.c src/launch.c src/update.c vendor/kcp/ikcp.c src/game_bridge.c vendor/cjson/cJSON.c $(MBED_SOURCES)
 HOST_OBJECTS = $(patsubst %.c,build/host/%.o,$(SOURCES))
 PS5_OBJECTS = $(patsubst %.c,build/ps5/%.o,$(SOURCES) src/ps5_fs.c)
 PS5_FS_WRAP = -Wl,--wrap=openat,--wrap=mkdirat,--wrap=unlinkat,--wrap=renameat,--wrap=fstatat,--wrap=dup
@@ -26,14 +26,14 @@ UNIT_HEADERS = $(wildcard src/*.h) vendor/cjson/cJSON.h vendor/mbedtls/mcd_mbedt
 
 build/host/vendor/kcp/ikcp.o build/ps5/vendor/kcp/ikcp.o: override CFLAGS += -w
 
-.PHONY: all host ps5 check transport-check unit-check secure-check secure-rng-check os-random-check abuse-check stun-check portmap-check tunnel-check game-bridge-check game-bridge-abuse-check host-patch-check release clean
+.PHONY: all host ps5 check transport-check update-check unit-check secure-check secure-rng-check os-random-check abuse-check stun-check portmap-check tunnel-check game-bridge-check game-bridge-abuse-check host-patch-check release clean
 all: host
 host: build/mcd2-server-host
 ps5: build/mcd2-server.elf
 build/mcd2-server-host: $(HOST_OBJECTS)
 	$(CC) $(CFLAGS) $(WARN) $^ -lm -o $@
 build/mcd2-server.elf: $(PS5_OBJECTS)
-	$(PS5_CC) $(CFLAGS) $(WARN) $^ $(PS5_FS_WRAP) -lSceUserService -o $@
+	$(PS5_CC) $(CFLAGS) $(WARN) $^ $(PS5_FS_WRAP) -lSceUserService -lSceSystemService -o $@
 # Native filesystem ABI regression payload; execution is an explicit console operation.
 build/ps5-fs-test.elf: test/ps5_fs_test.c src/ps5_fs.c
 	@mkdir -p $(@D)
@@ -83,7 +83,7 @@ build/login-test: test/login_test.c src/login.c vendor/cjson/cJSON.c $(UNIT_HEAD
 build/heartbeat-websocket.o: src/websocket.c src/transport.h src/mcd.h
 	@mkdir -p $(@D)
 	$(CC) $(UNIT_FLAGS) -DMCD_WS_PING_MS=100 -DMCD_WS_PONG_MS=300 -c $< -o $@
-build/transport-http.o: src/http.c src/transport.h src/secure.h src/abuse.h src/mcd.h
+build/transport-http.o: src/http.c src/launch.h src/transport.h src/secure.h src/abuse.h src/mcd.h
 	@mkdir -p $(@D)
 	$(CC) $(UNIT_FLAGS) -DMCD_TLS_HANDSHAKE_MS=$(TEST_HANDSHAKE_MS) -c $< -o $@
 build/transport-tracker.o: src/tracker.c src/tracker.h src/transport.h src/secure.h src/portmap.h src/mcd.h
@@ -95,10 +95,13 @@ build/transport-tunnel.o: src/tunnel.c src/tunnel.h src/stun.h src/transport.h s
 build/transport-party.o: src/party.c src/tracker.h src/game_bridge.h src/mcd.h
 	@mkdir -p $(@D)
 	$(CC) $(UNIT_FLAGS) -DGRACE_MS=4000 -DOWN_GAME_MS=8000 -c $< -o $@
+build/transport-update.o: src/update.c src/update.h src/update_key.h src/launch.h src/tracker.h src/transport.h src/mcd.h
+	@mkdir -p $(@D)
+	$(CC) $(UNIT_FLAGS) -DMCD_UPDATE_TEST -DQUIET_MS=1500 -DAGAIN_MS=700 -DLATER_MS=60000 -c $< -o $@
 build/transport-abuse.o: src/abuse.c src/abuse.h
 	@mkdir -p $(@D)
 	$(CC) $(UNIT_FLAGS) -DMCD_ABUSE_WINDOW_MS=5000 -DMCD_ABUSE_COOLDOWN_MS=600 -c $< -o $@
-build/mcd2-server-transport-test: $(filter-out build/host/src/websocket.o build/host/src/http.o build/host/src/abuse.o build/host/src/tracker.o build/host/src/party.o build/host/src/tunnel.o,$(HOST_OBJECTS)) build/transport-tracker.o build/transport-tunnel.o build/transport-party.o build/heartbeat-websocket.o build/transport-http.o build/transport-abuse.o
+build/mcd2-server-transport-test: $(filter-out build/host/src/websocket.o build/host/src/http.o build/host/src/abuse.o build/host/src/tracker.o build/host/src/party.o build/host/src/tunnel.o build/host/src/update.o,$(HOST_OBJECTS)) build/transport-update.o build/transport-tracker.o build/transport-tunnel.o build/transport-party.o build/heartbeat-websocket.o build/transport-http.o build/transport-abuse.o
 	$(CC) $(CFLAGS) $(WARN) $^ -lm -o $@
 build/pagewalk-test: test/pagewalk_test.c src/pagewalk.h
 	@mkdir -p $(@D)
@@ -106,10 +109,14 @@ build/pagewalk-test: test/pagewalk_test.c src/pagewalk.h
 build/keys-test: test/keys_test.c src/keys.c src/util.c src/os_random.c vendor/cjson/cJSON.c $(MBED_SOURCES) $(UNIT_HEADERS)
 	@mkdir -p $(@D)
 	$(CC) $(UNIT_FLAGS) $(filter %.c,$^) -lm -o $@
+build/launch-test: test/launch_test.c src/launch.c $(UNIT_SUPPORT) $(UNIT_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(UNIT_FLAGS) $(filter %.c,$^) -lm -o $@
 build/pace-test: test/pace_test.c src/pace.h
 	@mkdir -p $(@D)
 	$(CC) $(UNIT_FLAGS) $< -o $@
-unit-check: build/pace-test build/characters-test build/party-test build/login-test build/pagewalk-test build/keys-test
+unit-check: build/launch-test build/pace-test build/characters-test build/party-test build/login-test build/pagewalk-test build/keys-test
+	./build/launch-test
 	./build/pace-test
 	./build/keys-test
 	./build/pagewalk-test
@@ -118,6 +125,8 @@ unit-check: build/pace-test build/characters-test build/party-test build/login-t
 	./build/login-test
 transport-check: build/mcd2-server-transport-test
 	$(PYTHON) test/transport_test.py --server build/mcd2-server-transport-test --heartbeat-ms 100 --handshake-ms $(TEST_HANDSHAKE_MS) --abuse-cooldown-ms 600
+update-check: build/mcd2-server-transport-test
+	$(PYTHON) test/update_test.py --server build/mcd2-server-transport-test
 SECURE_TEST_INPUTS = test/secure_test.c src/secure.c src/secure.h src/transport.h src/mcd.h src/os_random.c src/os_random.h src/tls_roots.h $(MBED_SOURCES) vendor/cjson/cJSON.h vendor/mbedtls/mcd_mbedtls_config.h
 build/secure-test: $(SECURE_TEST_INPUTS)
 	@mkdir -p $(@D)
@@ -173,7 +182,7 @@ build/os-random-test: test/os_random_test.c src/os_random.c src/os_random.h
 	$(CC) $(UNIT_FLAGS) -DMCD_OS_RANDOM_TEST $(filter %.c,$^) -o $@
 os-random-check: build/os-random-test
 	./build/os-random-test
-check: unit-check transport-check secure-check secure-rng-check os-random-check abuse-check stun-check portmap-check game-bridge-check game-bridge-abuse-check
+check: unit-check transport-check update-check secure-check secure-rng-check os-random-check abuse-check stun-check portmap-check game-bridge-check game-bridge-abuse-check
 # What players get: no debug data, no paths of this machine.
 release:
 	@rm -rf build/ps5

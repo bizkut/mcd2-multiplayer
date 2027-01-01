@@ -38,10 +38,13 @@ bool mcd_tracker_awaiting(void);
 int mcd_tracker_awaited(const char *host, unsigned char out[32]);
 void mcd_tracker_arrived(const char *host);
 
-/* Connections to the servers in mcd_cfg.tracker, for tracker.c and match.c. */
+/* Connections to the servers in mcd_cfg.tracker, for tracker.c and match.c; update.c uses them for GitHub. */
 /* Name of the n-th configured server; false after the last one. */
 bool mcd_site_name(unsigned n, char out[sizeof(mcd_cfg.tracker)]);
 int mcd_site_open(const char *site, int64_t deadline, int *slot);
+/* Reads the head of a reply; the HTTP status or -1. */
+int mcd_site_head(mcd_stream *s, char *buf, size_t cap, int64_t deadline);
+bool mcd_site_header(const char *head, const char *name, char *out, size_t cap);
 int mcd_site_upgrade(mcd_stream *s, const char *site, const char *path, int64_t deadline);
 int mcd_site_send(int fd, const char *text, int64_t deadline);
 /* The next text message, or -1 with the reason the server gave for closing, or 0. */

@@ -70,7 +70,11 @@ int mcd_config_validate_identity(void) {
 #define LIVE_TRACKER "md2.ps5.pw"
 
 int mcd_config_load(const char *path) {
-    mcd_config cfg = { .bind = "127.0.0.1", .data_dir = MCD_DATA_DEFAULT, .port = MCD_PORT };
+    mcd_config cfg = { .bind = "127.0.0.1", .data_dir = MCD_DATA_DEFAULT, .port = MCD_PORT,
+#ifdef __PROSPERO__
+        .update = true,
+#endif
+    };
     static const char built_in[] =
 #ifdef __PROSPERO__
         "bind=0.0.0.0\npatch=true\nhost_patches=true\nport_map=auto\n";
@@ -91,6 +95,7 @@ int mcd_config_load(const char *path) {
         { "host_patches", &cfg.host_patches, 0 },
         { "mode", &cfg.offline, 0 },
         { "dial", &cfg.dial, 0 },
+        { "update", &cfg.update, 0 },
         { "port_map", cfg.port_map, sizeof(cfg.port_map) },
         { "tracker", cfg.tracker, sizeof(cfg.tracker) },
     };

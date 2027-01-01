@@ -1,3 +1,4 @@
+#include "launch.h"
 #include "transport.h"
 #include "secure.h"
 #include "keys.h"
@@ -170,7 +171,7 @@ static bool authorize(const mcd_request *req, mcd_response *res) {
         if (!req->body_len) return true;
         mcd_error(res, 400, "request", "Health requests cannot contain a body"); return false;
     }
-    bool status_request = !strcmp(req->path, "/status");
+    bool status_request = !strcmp(req->path, "/status") || !strncmp(req->path, "/launcher/", 10);
     if (mcd_cfg.offline && !status_request) {
         mcd_error(res, 403, "offline", "Native offline mode does not provide game or peer APIs"); return false;
     }
@@ -197,7 +198,7 @@ static bool authorize(const mcd_request *req, mcd_response *res) {
         }
     }
     if (status_request && req->body_len) {
-        mcd_error(res, 400, "request", "Status requests cannot contain a body"); return false;
+        mcd_error(res, 400, "request", "This request cannot contain a body"); return false;
     }
     return true;
 }
@@ -237,20 +238,7 @@ static void route_authorized(const mcd_request *req, mcd_response *res, mcd_stre
     if (peer_path(req->path)) {
         if (mcd_peer_character_route(req, res) || mcd_party_route(req, res)) return;
     } else {
-        if (!strcmp(req->path, "/status")) {
-            if (strcmp(req->method, "GET")) { mcd_error(res, 405, "method", "GET required"); return; }
-            char current[256];
-            mcd_patcher_status(current, sizeof(current));
-            cJSON *obj = cJSON_CreateObject();
-            if (!obj || !cJSON_AddStringToObject(obj, "patcher", current)) {
-                cJSON_Delete(obj);
-                mcd_error(res, 500, "status", "Status unavailable");
-                return;
-            }
-            strcpy(res->headers, "Cache-Control: no-store\r\n");
-            mcd_json(res, 200, obj);
-            return;
-        }
+        if (mcd_launch_route(req, res)) return;
         if (!strcmp(req->path, MCD_WS_PATH "/negotiate") || !strcmp(req->path, "/websocket/server/negotiate")) {
             if (strcmp(req->method, "GET")) { mcd_error(res, 405, "method", "GET required"); return; }
             mcd_ws_options options;

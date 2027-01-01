@@ -2,6 +2,7 @@
 #include "tracker.h"
 #include "match.h"
 #include "tunnel.h"
+#include "update.h"
 #include "transport.h"
 #include "game_bridge.h"
 
@@ -100,11 +101,12 @@ int main(int argc, char **argv) {
     if (mcd_http_listen()) { mcd_log("error", "cannot bind configured listener"); goto done; }
     if (mcd_cfg.patch && mcd_patcher_start()) { mcd_log("error", "patcher refused target"); mcd_http_stop(); mcd_game_stop(); mcd_patcher_stop(); goto done; }
     if (!mcd_cfg.offline && (mcd_http_dial_start() || mcd_portmap_start() || mcd_tracker_start() || mcd_match_start())) mcd_log("error", "Internet play could not start");
+    if (mcd_update_start()) mcd_log("error", "updates could not start");
     mcd_log("info", "%s %s listening on %s:%d", MCD_NAME, MCD_VERSION, mcd_cfg.bind, mcd_cfg.port);
     if (mcd_cfg.patch) mcd_notify("mcd2-server " MCD_VERSION " is running. Start the game now.");
     mcd_http_run();
     /* First stop networking and callbacks, then return patch ownership. */
-    mcd_http_signal_stop(); mcd_tracker_stop(); mcd_match_stop(); mcd_portmap_stop(); mcd_http_stop(); mcd_tunnel_stop(); mcd_game_stop(); mcd_patcher_stop(); result = 0;
+    mcd_http_signal_stop(); mcd_update_stop(); mcd_tracker_stop(); mcd_match_stop(); mcd_portmap_stop(); mcd_http_stop(); mcd_tunnel_stop(); mcd_game_stop(); mcd_patcher_stop(); result = 0;
 done:
     if (result) mcd_notify(problem);
     if (lock_fd >= 0) close(lock_fd);

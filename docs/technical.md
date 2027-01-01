@@ -65,6 +65,16 @@ Everything that another console sends is checked as if it came from an attacker.
 - **Not covered:** a host decides what happens in its game, so it can cheat with loot. The network code of the game itself receives the packets
   of players in the party directly; mcd2-server limits their number and size, not their content.
 
+## Updates
+
+At its start, and every six hours, the payload asks GitHub for the newest release. If there is one, it waits until the game has
+been closed for three minutes, downloads it and hands it to the payload loader (port 9021). The new payload then replaces the old
+one, as when you load it by hand. If anything goes wrong, the old one keeps running.
+
+Every release carries a file `mcd2-server.update` with the version, size and hash of the payload, signed with a key that is on no
+server. The payload only installs a newer version with a valid signature, so neither GitHub nor our server can slip it another
+file. Versions before 0.9.9 cannot do this.
+
 ## Settings
 
 `/data/mcd2-server/server.conf`, one `name=value` per line. Without the file the built-in values apply. With a file, **only** what it
@@ -76,6 +86,7 @@ contains applies, except for `tracker`. So start from [`server.conf.example`](..
 | `port` | `8092` | TCP port; the three after it are for UDP. |
 | `patch` | `true` | Prepare the game. |
 | `host_patches` | `true` | Allow this console to host. |
+| `update` | `true` | `true` or `false`. Installs new releases by itself, see [updates](#updates). |
 | `port_map` | `auto` | `auto`, the router's address, or leave it out. |
 | `tracker` | `md2.ps5.pw` | One or more servers, separated by commas, tried in this order. The live community server also applies when the line is missing. Empty (`tracker=`): no server, so neither party codes nor matchmaking. |
 | `mode` | `lan` | `offline`: for playing alone with offline heroes. See below. |

@@ -1448,10 +1448,17 @@ class Surface(unittest.TestCase):
     def test_local_patcher_status_is_private(self):
         status, body = self.request(b"GET /status HTTP/1.1\r\n\r\n")
         self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"patcher": "disabled"})
+        report = json.loads(body)
+        self.assertRegex(report.pop("version"), r"^\d+\.\d+\.\d+$")
+        self.assertEqual(report, {"patcher": "disabled", "launch": "idle", "update": "idle",
+                                  "game": {"installed": False, "version": "", "needed": "01.100.100"}})
         self.assertEqual(self.request(b"POST /status HTTP/1.1\r\n\r\n")[0], 405)
-        self.assertEqual(self.request(b"GET /status HTTP/1.1\r\nHost: other.example\r\n\r\n")[0], 403)
-        self.assertEqual(self.request(b"GET /status HTTP/1.1\r\nOrigin: http://other.example\r\n\r\n")[0], 403)
+        status, body = self.request(b"POST /launcher/start HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+        self.assertEqual((status, json.loads(body)["error"]), (409, "game_missing"))
+        self.assertEqual(self.request(b"GET /launcher/start HTTP/1.1\r\n\r\n")[0], 405)
+        for path in (b"GET /status", b"POST /launcher/start"):
+            self.assertEqual(self.request(path + b" HTTP/1.1\r\nHost: other.example\r\n\r\n")[0], 403)
+            self.assertEqual(self.request(path + b" HTTP/1.1\r\nOrigin: http://other.example\r\n\r\n")[0], 403)
         if self.peer_ips:
             self.assertEqual(self.request(b"GET /status HTTP/1.1\r\n\r\n", tls=True)[0], 403)
             self.assertEqual(self.request(b"GET /status HTTP/1.1\r\n\r\n",
@@ -1797,7 +1804,7 @@ class Surface(unittest.TestCase):
                 self.assertEqual(self.request(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode(), port=port)[0], 403)
             self.assertEqual(self.request(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n", port=port)[0], 200)
             status, body = self.request(b"GET /status HTTP/1.1\r\n\r\n", port=port)
-            self.assertEqual((status, json.loads(body)), (200, {"patcher": "disabled"}))
+            self.assertEqual((status, json.loads(body)["patcher"]), (200, "disabled"))
             if self.addresses:
                 self.assertEqual(self.request(b"GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n",
                                               host=self.addresses[0], port=port)[0], 200)

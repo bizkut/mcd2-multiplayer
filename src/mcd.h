@@ -8,7 +8,7 @@
 #include "cJSON.h"
 
 #define MCD_NAME "mcd2-server"
-#define MCD_VERSION "0.9.7"
+#define MCD_VERSION "0.9.9"
 #define MCD_PORT 8092
 #define MCD_PROTOCOL 2 /* between consoles and with the server; raise it when old versions would misbehave */
 #define MCD_ID_CAP 80
@@ -42,6 +42,7 @@ typedef struct {
     size_t peer_count;
     int port;
     bool patch, host_patches, offline;
+    bool update;        /* Replace ourselves with a newer release from GitHub while the game is closed. */
     bool dial;          /* We are unreachable: keep connections to our peers so they can call back. */
     char tracker[256];  /* Servers for party codes, first choice first, separated by commas; empty: only configured peers. */
     char port_map[64];  /* Router to ask for our public ports while the game is online, or "auto"; empty: never. */

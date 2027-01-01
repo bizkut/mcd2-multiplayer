@@ -105,6 +105,8 @@ Still stuck? Open an [issue](https://github.com/bizkut/mcd2-multiplayer/issues) 
 - **Privacy:** players in the same game can see each other's internet address, as in many games without a central server. This includes
   strangers from matchmaking. If you do not want that, play only with friends.
 - **Official servers:** the payload sends the game's online requests to your own console instead. Keep blocking the official servers as you do now.
+- **Updates:** the payload installs new versions from GitHub by itself while the game is closed. Load the newest file after a restart
+  anyway, it starts faster. To switch updates off, see the [settings](docs/technical.md#settings).
 - **Playing alone** works even when our server is down.
 
 ## Use another server

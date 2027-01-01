@@ -14,4 +14,7 @@ port_map=auto
 # still works, party codes and matchmaking do not.
 tracker=md2.ps5.pw
 
+# Installs new releases of mcd2-server from GitHub by itself while the game is closed. false: never.
+update=true
+
 # For playing alone with offline heroes there is an offline mode, see docs/technical.md.

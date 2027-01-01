@@ -115,10 +115,10 @@ int mcd_site_open(const char *site, int64_t deadline, int *slot)
 
 /* Reply head into buf (NUL-terminated), body bytes that came with it stay in the
  * stream. Returns the status or -1. */
-static int reply_head(mcd_stream *s, char *buf, int64_t deadline)
+int mcd_site_head(mcd_stream *s, char *buf, size_t cap, int64_t deadline)
 {
     size_t used = 0;
-    while (used < REPLY_MAX - 1) {
+    while (used < cap - 1) {
         /* Byte by byte: what follows the head belongs to the caller. */
         if (mcd_stream_recv(s, buf + used, 1, deadline) != 1) return -1;
         buf[++used] = 0;
@@ -130,7 +130,7 @@ static int reply_head(mcd_stream *s, char *buf, int64_t deadline)
     return -1;
 }
 
-static bool header(const char *head, const char *name, char *out, size_t cap)
+bool mcd_site_header(const char *head, const char *name, char *out, size_t cap)
 {
     size_t n = strlen(name);
     for (const char *line = strstr(head, "\r\n"); line; line = strstr(line + 2, "\r\n")) {
@@ -157,9 +157,9 @@ static int lookup_at(const char *site, const char *id, char host[MCD_ID_CAP], st
                      "Connection: close\r\n\r\n", id, site);
     mcd_stream s = { .fd = fd };
     cJSON *o = NULL;
-    if (mcd_send_all(fd, text, (size_t)n, deadline) || (result = reply_head(&s, text, deadline)) < 0) goto done;
+    if (mcd_send_all(fd, text, (size_t)n, deadline) || (result = mcd_site_head(&s, text, sizeof(text), deadline)) < 0) goto done;
     if (result != 200) { status = result == 404 || result == 410 ? result : 502; goto done; }
-    if (!header(text, "Content-Length", length, sizeof(length))) goto done;
+    if (!mcd_site_header(text, "Content-Length", length, sizeof(length))) goto done;
     long size = strtol(length, NULL, 10);
     if (size < 2 || size >= (long)sizeof(text) || mcd_stream_read(&s, text, (size_t)size, deadline)) goto done;
     o = mcd_parse_json((const unsigned char *)text, (size_t)size);
@@ -193,7 +193,7 @@ static int call_at(const char *site, const char *id)
     int n = snprintf(text, sizeof(text), "POST /v1/party/%s/call HTTP/1.1\r\nHost: %s\r\n" AGENT
                      "Content-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", id, site, size, body);
     mcd_stream s = { .fd = fd };
-    if (!mcd_send_all(fd, text, (size_t)n, deadline)) status = reply_head(&s, text, deadline);
+    if (!mcd_send_all(fd, text, (size_t)n, deadline)) status = mcd_site_head(&s, text, sizeof(text), deadline);
     mcd_http_disconnect(fd, slot);
     mcd_log("tracker", "asked the host to connect to us status=%d", status);
     return status;
@@ -475,7 +475,7 @@ int mcd_site_upgrade(mcd_stream *s, const char *site, const char *path, int64_t 
                         "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: %s\r\n\r\n",
                         path, site, key);
     if (mcd_send_all(s->fd, text, (size_t)size, deadline)) return -1;
-    int status = reply_head(s, text, deadline);
+    int status = mcd_site_head(s, text, sizeof(text), deadline);
     if (status != 101) {
         static bool told;
         mcd_log("tracker", "did not accept us status=%d", status);
@@ -487,7 +487,7 @@ int mcd_site_upgrade(mcd_stream *s, const char *site, const char *path, int64_t 
     snprintf(joined, sizeof(joined), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", key);
     if (mbedtls_sha1((unsigned char *)joined, strlen(joined), digest) ||
         mbedtls_base64_encode((unsigned char *)expected, sizeof(expected), &n, digest, sizeof(digest)) ||
-        !header(text, "Sec-WebSocket-Accept", actual, sizeof(actual)) || strcmp(actual, expected)) return -1;
+        !mcd_site_header(text, "Sec-WebSocket-Accept", actual, sizeof(actual)) || strcmp(actual, expected)) return -1;
     return 0;
 }
 
