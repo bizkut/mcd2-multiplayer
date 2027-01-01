@@ -137,6 +137,7 @@ int mcd_patcher_test_processes(void *buffer, size_t *size) {
     return 0;
 }
 bool mcd_patcher_test_game_alive(pid_t pid) { return pid == 42; }
+int mcd_thread(pthread_t *thread, void *(*run)(void *), void *arg) { return pthread_create(thread, NULL, run, arg); }
 void mcd_log(const char *level, const char *fmt, ...) { (void)level; (void)fmt; }
 void mcd_notify(const char *text) { (void)text; }
 bool mcd_safe_id(const char *value) { return value && *value; }

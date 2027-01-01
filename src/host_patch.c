@@ -468,6 +468,9 @@ int mcd_host_patches_prepare(mcd_host_patch_add add) {
     static const unsigned char zero4[4] = {0}, one4[4] = {1,0,0,0};
     static const unsigned char zero1[1] = {0}, one1[1] = {1};
     if (add(0xad79ab0, zero4, one4, 4) || add(0xad79ac8, zero1, one1, 1)) return -1;
+    /* p.NetEnableMoveCombining. A guest puts two frames into one move to save data. A hosting
+     * console steps the guest's animation once per move, so it moved at 30 Hz on the host's screen. */
+    if (add(0xaa90494, one4, zero4, 4)) return -1;
     /* Map-specific streaming override remains absent without runtime evidence. */
     return pointer(add, 0x9946108, 0x32f7df0, STUB_BASE + 0x510);
 }
