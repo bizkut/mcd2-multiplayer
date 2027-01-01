@@ -1,6 +1,6 @@
 # mcd2-multiplayer
 
-**The Minecraft Dungeons 2 community multiplayer server for PS5.**
+**The Minecraft Dungeons II community multiplayer server for PS5.**
 
 Play Minecraft Dungeons II online on a jailbroken PS5: with friends by party code, or with strangers through matchmaking, up to four
 players. It works without the official servers.
