@@ -8,7 +8,7 @@ export LLVM_CONFIG
 STUB_CC ?= $(if $(LLVM_CONFIG),$(shell $(LLVM_CONFIG) --bindir)/clang,clang)
 STUB_LD ?= $(firstword $(wildcard $(if $(LLVM_CONFIG),$(shell $(LLVM_CONFIG) --bindir)/ld.lld)) $(shell command -v ld.lld 2>/dev/null))
 PS5_CC = $(PS5_SDK)/bin/prospero-clang
-CPPFLAGS += -Isrc -Ibuild -Ivendor/cjson -Ivendor/mbedtls/include -Ivendor/mbedtls -isystem vendor/kcp -DMBEDTLS_CONFIG_FILE='"mcd_mbedtls_config.h"'
+CPPFLAGS += -Isrc -Ibuild -Ivendor/cjson -Ivendor/mbedtls/include -Ivendor/mbedtls -isystem vendor/kcp -DMBEDTLS_CONFIG_FILE='"mcd_mbedtls_config.h"' -DCJSON_NESTING_LIMIT=128
 CFLAGS ?= -O2 -g
 WARN = -std=c11 -Wall -Wextra -Wpedantic -pthread
 HOST_STUB_BASE = 0x0828e800
@@ -16,7 +16,7 @@ HOST_STUB_BASE = 0x0828e800
 HOST_RODATA_BASE = 0x0af13d40
 MBED_SOURCES = $(addprefix vendor/mbedtls/library/,sha1.c md5.c base64.c constant_time.c platform_util.c aes.c gcm.c cipher.c cipher_wrap.c md.c sha256.c ssl_tls.c ssl_msg.c ssl_ciphersuites.c ssl_client.c ssl_tls12_client.c ssl_tls12_server.c ssl_cookie.c \
   asn1parse.c asn1write.c bignum.c bignum_core.c bignum_mod.c bignum_mod_raw.c chacha20.c chachapoly.c ecdh.c ecdsa.c ecp.c ecp_curves.c ecp_curves_new.c oid.c pk.c pk_ecc.c pk_wrap.c pkcs5.c pkparse.c poly1305.c rsa.c rsa_alt_helpers.c sha512.c x509.c x509_crt.c)
-SOURCES = src/main.c src/config.c src/util.c src/http.c src/websocket.c src/login.c src/characters.c src/peer.c src/party.c src/patcher.c src/host_patch.c src/secure.c src/os_random.c src/abuse.c src/stun.c src/portmap.c src/tracker.c src/match.c src/tunnel.c vendor/kcp/ikcp.c src/game_bridge.c vendor/cjson/cJSON.c $(MBED_SOURCES)
+SOURCES = src/main.c src/config.c src/util.c src/keys.c src/http.c src/websocket.c src/login.c src/characters.c src/peer.c src/party.c src/patcher.c src/host_patch.c src/secure.c src/os_random.c src/abuse.c src/stun.c src/portmap.c src/tracker.c src/match.c src/tunnel.c vendor/kcp/ikcp.c src/game_bridge.c vendor/cjson/cJSON.c $(MBED_SOURCES)
 HOST_OBJECTS = $(patsubst %.c,build/host/%.o,$(SOURCES))
 PS5_OBJECTS = $(patsubst %.c,build/ps5/%.o,$(SOURCES) src/ps5_fs.c)
 PS5_FS_WRAP = -Wl,--wrap=openat,--wrap=mkdirat,--wrap=unlinkat,--wrap=renameat,--wrap=fstatat,--wrap=dup
@@ -103,7 +103,11 @@ build/mcd2-server-transport-test: $(filter-out build/host/src/websocket.o build/
 build/pagewalk-test: test/pagewalk_test.c src/pagewalk.h
 	@mkdir -p $(@D)
 	$(CC) $(UNIT_FLAGS) $< -o $@
-unit-check: build/characters-test build/party-test build/login-test build/pagewalk-test
+build/keys-test: test/keys_test.c src/keys.c src/util.c src/os_random.c vendor/cjson/cJSON.c $(MBED_SOURCES) $(UNIT_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(UNIT_FLAGS) $(filter %.c,$^) -lm -o $@
+unit-check: build/characters-test build/party-test build/login-test build/pagewalk-test build/keys-test
+	./build/keys-test
 	./build/pagewalk-test
 	./build/characters-test
 	./build/party-test

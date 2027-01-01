@@ -29,6 +29,8 @@ included, and we cannot give it to you.
 
 ## Release
 
-1. Raise `MCD_VERSION` in `src/mcd.h` and commit.
+1. Raise `MCD_VERSION` in `src/mcd.h` and commit. This never forces anybody to update.
+   Raise `MCD_PROTOCOL` only for a change that old versions cannot play with, or for a serious security hole: consoles with different
+   numbers do not connect, and ask for an update. New fields in messages are no reason, because unknown ones are ignored.
 2. Push a tag with the same number: `git tag v0.9.0 && git push origin v0.9.0`.
 3. GitHub runs the tests, builds `mcd2-server.elf` and drafts a release. Download the file, try it on a PS5, and publish the draft.

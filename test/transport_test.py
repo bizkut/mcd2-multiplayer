@@ -104,6 +104,44 @@ def code_context(code, caller, recipient):
     return context
 
 
+def x25519(scalar, u):
+    """RFC 7748, independent of the server's code."""
+    p, k = 2**255 - 19, int.from_bytes(scalar, "little") & ~7 & (2**255 - 1) | 2**254
+    x1 = int.from_bytes(u, "little") & (2**255 - 1)
+    x2, z2, x3, z3 = 1, 0, x1, 1
+    for i in range(254, -1, -1):
+        bit = k >> i & 1
+        if bit:
+            x2, z2, x3, z3 = x3, z3, x2, z2
+        a, b, c, d = x2 + z2, x2 - z2, x3 + z3, x3 - z3
+        aa, bb, da, cb = a * a % p, b * b % p, d * a % p, c * b % p
+        e = aa - bb
+        x3, z3 = (da + cb) ** 2 % p, x1 * (da - cb) ** 2 % p
+        x2, z2 = aa * bb % p, e * (aa + 121665 * e) % p
+        if bit:
+            x2, z2, x3, z3 = x3, z3, x2, z2
+    return (x2 * pow(z2, p - 2, p) % p).to_bytes(32, "little")
+
+
+class Identity:
+    """A console: its id is the fingerprint of its public key."""
+    def __init__(self, token=None):
+        self.token = token or secrets.token_hex(32)
+        self.secret = hashlib.sha256(b"mcd2-key-v1|" + self.token.encode()).digest()
+        self.public = x25519(self.secret, (9).to_bytes(32, "little")).hex()
+        raw = bytearray(hashlib.sha256(b"mcd2-id-v1|" + self.public.encode()).digest()[:16])
+        raw[6], raw[8] = raw[6] & 15 | 0x40, raw[8] & 63 | 0x80
+        h = raw.hex()
+        self.id = f"{h[:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:]}"
+
+    def pair_key(self, public, host, guest):
+        return hmac.digest(x25519(self.secret, bytes.fromhex(public)), f"mcd2-pair-v2|{host}|{guest}".encode(), "sha256").hex()
+
+
+def contact_proof(key, role, host_random, guest_random):
+    return hmac.digest(bytes.fromhex(key), f"mcd2-proof-v2|{role}|{host_random}|{guest_random}".encode(), "sha256").hex()
+
+
 def free_port():
     """Below the ports that the system hands out, so that nobody else takes it before the server starts."""
     while True:
@@ -751,32 +789,65 @@ class Surface(unittest.TestCase):
             code = party.wait_event("Party", "PartyCreated")["party"]["code"]
             tracker.wait(1)
 
-            def ask(caller, proof, path="/peer/pair", method="POST", secret=code):
-                body = json.dumps({"proof": proof}).encode()
-                raw = socket.create_connection((self.addresses[0], port), timeout=2)
-                with code_context(secret, caller, host).wrap_socket(raw) as sock:
-                    sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: peer\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
-                    status, reply = self.read_response(sock)
-                return status, json.loads(reply)
+            def exchange(sock, body, path, method):
+                sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: peer\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                head = bytearray()
+                while not head.endswith(b"\r\n\r\n"):
+                    head.extend(exact(sock, 1))
+                size = int(re.search(rb"(?i)content-length: (\d+)", head)[1])
+                return int(head.split()[1]), json.loads(exact(sock, size) or b"null")
 
-            proof, other = secrets.token_hex(32), secrets.token_hex(32)
-            status, first = ask("friend", proof)
+            def ask(who, claim=None, path="/peer/pair", method="POST", secret=code, proof=None):
+                """Returns the status and the key. claim: an id that may belong to somebody else."""
+                claim, random = claim or who.id, secrets.token_hex(32)
+                raw = socket.create_connection((self.addresses[0], port), timeout=2)
+                with code_context(secret, claim, host).wrap_socket(raw) as sock:
+                    status, shown = exchange(sock, json.dumps({"public": who.public, "random": random}).encode(), path, method)
+                    if status != 200:
+                        return status, None
+                    self.assertEqual(set(shown), {"public", "random"})
+                    self.assertEqual(host_identity.public, shown["public"])
+                    key = who.pair_key(shown["public"], host, claim)
+                    status, answer = exchange(sock, json.dumps({"proof": proof or contact_proof(key, "guest", shown["random"], random)}).encode(), path, method)
+                    if status != 200:
+                        return status, None
+                    self.assertEqual(answer, {"proof": contact_proof(key, "host", shown["random"], random)})
+                return status, key
+
+            def call(who, key, path="/peer/nothing", body=b"", method="GET"):
+                raw = socket.create_connection((self.addresses[0], port), timeout=2)
+                with psk_context(bytes.fromhex(key), who.id, host).wrap_socket(raw) as sock:
+                    sock.sendall(f"{method} {path} HTTP/1.1\r\nHost: peer\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                    return self.read_response(sock)[0]
+
+            host_identity = Identity(json.loads((data / "identity.json").read_text())["token"])
+            self.assertEqual(host_identity.id, host)
+            friend, liar = Identity(), Identity()
+            status, key = ask(friend)
             self.assertEqual(status, 200)
-            self.observed_secrets.append(first["key"])
-            self.assertEqual(ask("friend", proof), (200, first))  # the same console again
-            self.assertEqual(ask("friend", other)[0], 409)  # somebody else with the same id
-            self.assertEqual(ask("configured", other)[0], 409)
-            self.assertEqual(ask("friend", "x")[0], 403)
+            self.observed_secrets.append(key)
+            self.assertEqual(ask(friend), (200, key))  # the same console again
+            self.assertEqual(ask(liar, claim=friend.id)[0], 403)  # its id does not belong to this key
+            self.assertEqual(ask(liar, claim="configured")[0], 403)
+            thief = Identity()
+            thief.public, thief.id = friend.public, friend.id  # knows all that the friend shows to others
+            self.assertEqual(ask(thief)[0], 403)
+            self.assertEqual(ask(friend, proof="x")[0], 403)
             for path in ("/peer/party/join", "/peer/park", "/peer/characters/x", "/healthz"):
-                self.assertEqual(ask("friend", proof, path)[0], 403)
+                self.assertEqual(ask(friend, path=path)[0], 403)
             with self.assertRaises((ssl.SSLError, OSError)):
-                ask("friend", proof, secret="ABCD2345")
-            # The agreed key works, and one address cannot take all the places.
-            raw = socket.create_connection((self.addresses[0], port), timeout=2)
-            with psk_context(bytes.fromhex(first["key"]), "friend", host).wrap_socket(raw) as sock:
-                sock.sendall(b"GET /peer/nothing HTTP/1.1\r\nHost: peer\r\nContent-Length: 0\r\n\r\n")
-                self.assertEqual(self.read_response(sock)[0], 404)
-            results = [ask(f"friend-{i}", secrets.token_hex(32))[0] for i in range(5)]
+                ask(friend, secret="ABCD2345")
+            # The agreed key still works, also after all that.
+            self.assertEqual(call(friend, key), 404)
+            # Deep nesting and large bodies must not hurt the server; only hero saves are large.
+            for body, expected in ((b'{"a":' * 1000, 400), (b'{"userId":"' + friend.id.encode() + b'","x":' + b"[" * 2000 + b"]" * 2000 + b"}", 400),
+                                   (b"[" + b"0," * 40000 + b"0]", 413)):
+                answer = call(friend, key, "/peer/party/join", body, "POST")
+                self.assertIn(answer, (expected, 403))
+                self.assertEqual(call(friend, key), 404)
+            self.assertEqual(call(friend, key, "/peer/party/join", b" " * 70000, "POST"), 413)
+            # One address cannot take all the places.
+            results = [ask(Identity())[0] for _ in range(5)]
             self.assertEqual(results, [200, 200, 200, 409, 409])
             # Hanging up during the handshake counts as a failed attempt.
             for _ in range(8):
@@ -784,9 +855,9 @@ class Surface(unittest.TestCase):
                 time.sleep(0.02)
             time.sleep(0.1)
             with self.assertRaises((ssl.SSLError, OSError)):
-                ask("friend", proof)
+                ask(friend)
             time.sleep(ABUSE_COOLDOWN_MS / 1000 + 0.2)
-            self.assertEqual(ask("friend", proof)[0], 200)
+            self.assertEqual(ask(friend)[0], 200)
         finally:
             tracker.listener.close()
             if party:
@@ -1134,6 +1205,10 @@ class Surface(unittest.TestCase):
     def paired_save_flow(self, address, dial=False, by_code=False, local=None):
         host_id = "e1000000-0000-4000-8000-000000000001"
         owner_id = "e2000000-0000-4000-8000-000000000002"
+        tokens = {host_id: secrets.token_hex(32), owner_id: secrets.token_hex(32)}
+        if by_code:
+            made = Identity(), Identity()
+            (host_id, owner_id), tokens = (x.id for x in made), {x.id: x.token for x in made}
         host_hero = "e1000000-0000-4000-8000-000000001001"
         owner_hero = "e2000000-0000-4000-8000-000000001002"
         key = secrets.token_hex(32)
@@ -1165,7 +1240,7 @@ class Surface(unittest.TestCase):
             )
             for identity, port, data, peer_id, peer_port in fixtures:
                 data.mkdir(mode=0o700)
-                token = secrets.token_hex(32)
+                token = tokens[identity]
                 self.observed_secrets.append(token)
                 write_config(data / "identity.json",
                              json.dumps({"id": identity, "name": "TLS save fixture", "token": token}))

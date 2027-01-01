@@ -46,12 +46,15 @@ int mcd_characters_test_fsync(int fd) {
     }
     return fsync(fd);
 }
+int mcd_characters_test_backup_seconds = 1800;
 static const char save_one[] =
     "{\"SerializeMeta\":{\"InternalVersion\":0,\"HardFormat\":\"CharacterSaveV1\","
     "\"SoftVersion\":2,\"FormatHash\":3777917472},\"CharacterSaveV1\":{"
-    "\"Metadata\":{\"CharacterId\":\"source\",\"UnknownFutureField\":[1,true]},"
-    "\"Inventory\":{}},\"UnknownTopLevel\":{\"value\":\"preserve me\"}}";
-static const char save_two[] = "{\"CharacterSaveV1\":{\"Metadata\":{\"level\":2}}}";
+    "\"Metadata\":{\"CharacterId\":\"source\",\"UnknownFutureField\":[1,true],\"mark\":1},"
+    "\"Inventory\":{\"unknown\":{\"number\":0}}},\"UnknownTopLevel\":{\"value\":\"preserve me\"}}";
+static const char save_two[] = "{\"SerializeMeta\":{\"InternalVersion\":0,\"HardFormat\":\"CharacterSaveV1\","
+    "\"SoftVersion\":2,\"FormatHash\":3777917472},"
+    "\"CharacterSaveV1\":{\"Metadata\":{\"CharacterId\":\"source\",\"UnknownFutureField\":[1,true],\"mark\":2},\"Inventory\":{\"unknown\":{\"number\":0}}}}";
 
 void mcd_party_character_changed(void) { ++notifications; }
 void mcd_party_hero_returned(void)
@@ -137,6 +140,11 @@ int mcd_http_peer(const char *base, const char *method, const char *path,
             } else if (owner_metadata_mode == 4)
                 assert(cJSON_AddNumberToObject(map, "wrong-type", 1));
             assert(cJSON_AddItemToObject(sas, "metadata", map));
+        }
+        if (owner_metadata_mode == 5) {
+            cJSON *other = cJSON_Duplicate(sas, true);
+            assert(cJSON_ReplaceItemInObjectCaseSensitive(other, "url", cJSON_CreateString("http://x/spicewood/parties/p/owner")));
+            assert(cJSON_AddItemToObject(obj, "SasUrl", other) && cJSON_AddStringToObject(obj, "ID", "other"));
         }
         int status = res->status;
         free(res->body);
@@ -621,8 +629,8 @@ static void test_peer(void) {
         expect_blob(guest_url, save_one);
     }
     const char finite[] =
-        "{\"CharacterSaveV1\":{\"Ability\":{\"nested\":[{\"unknownNumber\":1.25e100}]},"
-        "\"Inventory\":{\"unknown\":{\"number\":-1.25e-100}}},\"futureNumber\":3.14}";
+        "{\"SerializeMeta\":{\"InternalVersion\":0,\"HardFormat\":\"CharacterSaveV1\",\"SoftVersion\":2,\"FormatHash\":3777917472},"
+        "\"CharacterSaveV1\":{\"Metadata\":{\"CharacterId\":\"source\",\"UnknownFutureField\":[1,true],\"mark\":2},\"Inventory\":{\"unknown\":{\"number\":-1.25e-100}}},\"futureNumber\":3.14}";
     call("PUT", guest_url, finite, 201);
     expect_blob(guest_url, finite);
     call("PUT", guest_url, save_one, 201);
@@ -723,7 +731,7 @@ static void test_peer(void) {
 
     /* Quote-heavy saves are forwarded unchanged, not escaped into a JSON body. */
     char escaped[4096];
-    size_t at = (size_t)snprintf(escaped, sizeof(escaped), "{\"future\":\"");
+    size_t at = (size_t)snprintf(escaped, sizeof(escaped), "%.*s,\"future\":\"", (int)strlen(save_two) - 1, save_two);
     for (unsigned i = 0; i < 1800; ++i) { escaped[at++] = '\\'; escaped[at++] = '"'; }
     memcpy(escaped + at, "\"}", 3);
     expected_peer_body = escaped;
@@ -870,6 +878,118 @@ static cJSON *admission_descriptor(const char *id, const char *session) {
     return out;
 }
 
+/* What a host may send back for a hero of ours, the backups, and the way back. */
+static const char *hero_save(const char *id, const char *level, const char *quests, const char *items, const char *more) {
+    static char text[4096];
+    snprintf(text, sizeof(text), "{\"SerializeMeta\":{\"HardFormat\":\"CharacterSaveV1\",\"SoftVersion\":2},\"CharacterSaveV1\":{"
+             "\"MetaData\":{\"CharacterId\":\"%s\",\"ReleaseToggles\":[\"R1\"],\"Level\":%s},\"Ability\":{\"Attributes\":[{\"AttributeName\":\"Level\",\"CurrentValue\":%s}]},"
+             "\"Inventory\":{\"Entries\":[%s]},\"quest\":{\"Quests\":[%s]}%s}}", id, level, level, items, quests, more);
+    return text;
+}
+static char *swap(const char *text, const char *old, const char *new) {
+    const char *at = strstr(text, old); assert(at);
+    char *out = malloc(strlen(text) + strlen(new) + 1);
+    sprintf(out, "%.*s%s%s", (int)(at - text), text, new, at + strlen(old)); return out;
+}
+static size_t size_of(const char *name) {
+    char path[1024]; struct stat st;
+    snprintf(path, sizeof(path), "%s/characters/%s", owner_dir, name);
+    return stat(path, &st) ? 0 : (size_t)st.st_size;
+}
+static void join_session(const char *session, char guest_url[256]) {
+    use_store(owner_dir);
+    cJSON *grant = mcd_character_grant_issue("local-user", "Real_Hero", session); assert(grant);
+    use_store(host_dir);
+    assert(mcd_peer_register("remote-user", "Real_Hero", session, grant) == 0); cJSON_Delete(grant);
+    call("GET", MCD_GAME_CHARACTER "real_hero", NULL, 200); get_url(guest_url);
+}
+static void leave_session(const char *session) {
+    use_store(owner_dir); mcd_character_grant_retire("local-user", "Real_Hero", session, 0);
+    use_store(host_dir); mcd_peer_release("remote-user", "Real_Hero", session);
+}
+static void test_harmful_saves(void) {
+#define DONE "{\"QuestName\":\"CA00\",\"State\":\"Completed\"}"
+#define OPEN "{\"QuestName\":\"CA00\",\"State\":\"Active\"}"
+#define TWO "{\"ItemData\":{\"TypeTag\":\"Sword\"},\"StackCount\":1},{\"ItemData\":{\"TypeTag\":\"Bow\"},\"StackCount\":1}"
+#define ONE "{\"ItemData\":{\"TypeTag\":\"Sword\"},\"StackCount\":1}"
+    char owner_url[256], url[256], good[4096];
+    use_store(owner_dir);
+    call("POST", "/spicewood/characters/online", "{\"id\":\"Real_Hero\",\"playerType\":\"PLAYER\"}", 200); get_url(owner_url);
+    snprintf(good, sizeof(good), "%s", hero_save("REAL_HERO", "20", DONE, TWO, ""));
+    call("PUT", owner_url, good, 201);
+    call("PUT", "/spicewood/profiles/characters/primary", "{\"characterId\":\"Real_Hero\",\"userType\":\"MAIN\"}", 200);
+    mcd_characters_test_backup_seconds = 1800;
+    join_session("harm-session-1", url); expect_blob(url, good);
+    /* A host must not be able to keep us busy: this took minutes. */
+    char *many = malloc(1000000); size_t at = (size_t)sprintf(many, "%.*s,\"z\":{\"0\":0", (int)strlen(good) - 1, good);
+    for (int i = 1; i < 60000; ++i) at += (size_t)sprintf(many + at, ",\"%x\":0", i);
+    strcpy(many + at, "}}");
+    const struct { const char *what, *body; } *b, bad[] = {
+        {"level", strdup(hero_save("REAL_HERO", "1", DONE, TWO, ""))},
+        {"too high", strdup(hero_save("REAL_HERO", "101", DONE, TWO, ""))},
+        {"level as text", strdup(hero_save("REAL_HERO", "\"20\"", DONE, TWO, ""))},
+        {"other hero", strdup(hero_save("OTHER_HERO", "20", DONE, TWO, ""))},
+        {"story", strdup(hero_save("REAL_HERO", "20", OPEN, TWO, ""))},
+        {"no quests", strdup(hero_save("REAL_HERO", "20", "", TWO, ""))},
+        {"no items", strdup(hero_save("REAL_HERO", "20", DONE, "", ""))},
+        {"items of another kind", strdup(hero_save("REAL_HERO", "20", DONE, "7", ""))},
+        {"item without its parts", strdup(hero_save("REAL_HERO", "20", DONE, "{\"ItemData\":[],\"StackCount\":1}", ""))},
+        {"a second level", strdup(hero_save("REAL_HERO", "20,\"level\":1", DONE, TWO, ""))},
+        {"a second inventory", strdup(hero_save("REAL_HERO", "20", DONE, TWO, ",\"INVENTORY\":{\"Entries\":[]}"))},
+        {"another version", swap(good, "\"SoftVersion\":2", "\"SoftVersion\":3")},
+        {"an unknown part of the game", swap(good, "[\"R1\"]", "[\"R1\",\"R9\"]")},
+        {"an empty item", swap(good, TWO, "{}")},
+        {"an empty part", swap(good, "{\"Quests\":[" DONE "]}", "{}")},
+        {"a second state", swap(good, "\"Completed\"", "\"Completed\",\"state\":\"Active\"")},
+        {"many names", many},
+        {"a part is missing", "{\"SerializeMeta\":{\"HardFormat\":\"CharacterSaveV1\"},\"CharacterSaveV1\":{\"MetaData\":{\"CharacterId\":\"REAL_HERO\",\"Level\":20}}}"},
+        {"no hero", "{\"SerializeMeta\":{\"HardFormat\":\"CharacterSaveV1\"}}"},
+    };
+    for (b = bad; b < bad + sizeof(bad) / sizeof(*bad); ++b) { call("PUT", url, b->body, 400); expect_blob(url, good); }
+    for (size_t i = 0; i < 17; ++i) free((void *)(uintptr_t)bad[i].body);
+    /* Progress, salvaging and new fields are fine, and a refusal does not end the session. */
+    char next[4096]; snprintf(next, sizeof(next), "%s", hero_save("REAL_HERO", "21", DONE "," OPEN, ONE, ",\"Future\":{\"a\":1}"));
+    call("PUT", url, next, 201); leave_session("harm-session-1"); use_store(owner_dir); expect_blob(owner_url, next);
+    /* One backup, then none for half an hour, then one for each session, ten in all. */
+    private_file(owner_dir, "real_hero.backup-0"); assert(size_of("real_hero.backup-0") == strlen(good));
+    join_session("harm-session-2", url); leave_session("harm-session-2"); assert(!size_of("real_hero.backup-1"));
+    mcd_characters_test_backup_seconds = 0;
+    for (int i = 0; i < 10; ++i) { char s[32]; snprintf(s, sizeof(s), "later-session-%d", i); join_session(s, url); leave_session(s); }
+    assert(size_of("real_hero.backup-9") == strlen(next) && size_of("real_hero.backup-0") == strlen(next) && !size_of("real_hero.backup-10"));
+    /* restore.json as FTP leaves it */
+    use_store(owner_dir); assert(!mcd_characters_restore());
+    char from[1024], to[1024]; snprintf(to, sizeof(to), "%s/restore.json", owner_dir);
+    const char *const files[] = {"not a save", save_one, good}; const int result[] = {-1, -1, 1};
+    for (int i = 0; i < 3; ++i) {
+        FILE *f = fopen(to, "w"); assert(f && fputs(files[i], f) >= 0 && !fclose(f) && !chmod(to, 0777));
+        assert(mcd_characters_restore() == result[i] && access(to, F_OK) && !mcd_characters_restore());
+        expect_blob(owner_url, i < 2 ? next : good);
+    }
+    snprintf(from, sizeof(from), "%s/restored.json", owner_dir); assert(!access(from, F_OK));
+    call("DELETE", "/spicewood/characters/id/Real_Hero", NULL, 200); assert(!size_of("real_hero.backup-3"));
+    use_store(host_dir);
+}
+
+/* Our game would take the last of two fields that differ only in case. */
+static void test_metadata_has_no_second_url(void) {
+    char url[256];
+    use_store(owner_dir);
+    call("POST", "/spicewood/characters/online", "{\"id\":\"Meta_Hero\",\"playerType\":\"PLAYER\",\"skin\":\"SW.Skin.Valorie\"}", 200);
+    call("PUT", "/spicewood/profiles/characters/primary", "{\"characterId\":\"Meta_Hero\",\"userType\":\"MAIN\"}", 200);
+    cJSON *grant = mcd_character_grant_issue("local-user", "Meta_Hero", "metadata-session"); assert(grant);
+    use_store(host_dir);
+    assert(mcd_peer_register("remote-user", "Meta_Hero", "metadata-session", grant) == 0); cJSON_Delete(grant);
+    owner_metadata_mode = 5;
+    call("GET", MCD_GAME_CHARACTER "meta_hero", NULL, 200);
+    owner_metadata_mode = 0;
+    get_url(url);
+    cJSON *shown = json_reply();
+    assert(cJSON_GetArraySize(shown) == 5 && !strcmp(mcd_js(shown, "id"), "Meta_Hero") &&
+           !strcmp(mcd_js(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(shown, "loadout"), 0), "value"), "SW.Skin.Valorie"));
+    cJSON_Delete(shown);
+    mcd_peer_release("remote-user", "Meta_Hero", "metadata-session");
+}
+
 static void test_peer_capacity(void) {
     const char *session = "admission-session";
     char character[MCD_ID_CAP];
@@ -996,6 +1116,8 @@ int main(void) {
     test_retry_durability();
     test_limit_error();
     test_peer();
+    test_harmful_saves();
+    test_metadata_has_no_second_url();
     test_peer_capacity();
     test_loadout_dresses_save();
     test_symlink_paths(absolute);

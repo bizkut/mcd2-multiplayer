@@ -1,10 +1,10 @@
 #include "transport.h"
 #include "secure.h"
+#include "keys.h"
 #include "tracker.h"
 #include "match.h"
 #include "tunnel.h"
 #include "abuse.h"
-#include "mbedtls/md.h"
 #include "mbedtls/platform_util.h"
 
 #include <arpa/inet.h>
@@ -48,6 +48,8 @@ static _Atomic int64_t refused_at[MCD_PAIR_SLOTS];
  * that closes. Nobody else touches a parked fd. */
 #define PARK_PATH "/peer/park"
 #define CONTACT_PATH "/peer/pair"
+#define CONTACT_BODY 256
+#define PEER_BODY_MAX (64u * 1024)
 #define PARK_LINKS 3
 #define PARK_MAX (PARK_LINKS * MCD_PAIR_SLOTS) /* so a live pair always finds room */
 #define PARK_WAIT_MS 4000
@@ -404,16 +406,29 @@ static bool any_guest(void) {
 static bool known_source(uint32_t ip) {
     for (size_t i = 0; i < MCD_PAIR_SLOTS; ++i) {
         const mcd_pair *pair = mcd_pair_at(i);
-        if (pair && pair->ipv4 == ip) return true;
+        /* One that we were only introduced to is not ours before it is in the party. */
+        if (pair && __atomic_load_n(&pair->ipv4, __ATOMIC_RELAXED) == ip && (!pair->stranger || mcd_tunnel_is(ip) || mcd_party_uses(pair->id))) return true;
     }
     return false;
+}
+/* Only hero saves are large. JSON takes up to thirty times its size when it is parsed. */
+static size_t body_max(const char *path) {
+    return !peer_path(path) || (strstr(path, "/blob") && strncmp(path, "/peer/party/", 12)) ? MCD_BODY_MAX : PEER_BODY_MAX;
+}
+static int read_body(mcd_stream *stream, mcd_request *req, int64_t deadline) {
+    if (req->body_len > body_max(req->path)) return 413;
+    if (!(req->body = malloc(req->body_len + 1))) return 500;
+    if (mcd_stream_read(stream, req->body, req->body_len, deadline)) return 400;
+    req->body[req->body_len] = 0;
+    return 0;
 }
 static void drop_link(int fd) {
     (void)mcd_tls_take(fd);
     mcd_tls_close(fd);
     close(fd);
 }
-static bool park(int fd, const char *peer) {
+static bool park(int fd, const mcd_pair *pair) {
+    const char *peer = pair->id;
     int oldest = -1, slot = -1, links = 0;
     pthread_mutex_lock(&parked_mu);
     for (int i = 0; i < PARK_MAX; ++i) {
@@ -424,7 +439,7 @@ static bool park(int fd, const char *peer) {
     }
     int replaced = -1;
     if (links >= PARK_LINKS) { slot = oldest; replaced = parked[slot].fd; }
-    if (slot >= 0 && !stopping) {
+    if (slot >= 0 && !stopping && mcd_pair_live(pair)) {
         parked[slot].fd = fd; parked[slot].since = mcd_deadline(0);
         snprintf(parked[slot].peer, sizeof(parked[slot].peer), "%s", peer);
     } else slot = -1;
@@ -467,56 +482,72 @@ static bool initial_tls(int fd, int64_t deadline) {
     do { n = recv(fd, &first, 1, MSG_PEEK); } while (n < 0 && errno == EINTR);
     return n == 1 && first == 0x16;
 }
-/* Shows one other console that we are the same one as before, also after a restart. */
-static int own_proof(const char *recipient, char out[MCD_TOKEN_CAP]) {
-    static const char label[] = "mcd2-proof-v1|";
-    unsigned char mac[32];
-    char text[sizeof(label) + MCD_ID_CAP];
-    int n = snprintf(text, sizeof(text), "%s%s", label, recipient);
-    if (mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), (const unsigned char *)mcd_self.token,
-                        strlen(mcd_self.token), (const unsigned char *)text, (size_t)n, mac)) return -1;
-    for (int i = 0; i < 32; ++i) snprintf(out + 2 * i, 3, "%02x", mac[i]);
-    return 0;
+/* One small JSON request of a first contact. 0, or the HTTP status of the refusal. */
+static int contact_read(mcd_stream *stream, mcd_request *req, char *head, int64_t deadline, cJSON **out) {
+    char body[CONTACT_BODY];
+    memset(req->headers, 0, sizeof(req->headers)); req->header_count = 0; req->body_len = 0; req->query[0] = 0;
+    int status = headers(stream, req, head, deadline, false, NULL);
+    if (!status && (strcmp(req->path, CONTACT_PATH) || strcmp(req->method, "POST"))) status = 403;
+    if (!status && (req->body_len >= sizeof(body) || mcd_stream_read(stream, body, req->body_len, deadline))) status = 400;
+    if (!status && stream->pending_len) status = 400; /* one at a time */
+    *out = status ? NULL : mcd_parse_json((unsigned char *)body, req->body_len);
+    return status;
 }
-/* A console that knows our party code, and nothing more is known about it. It gets
- * a random key of its own; only then is it a peer. */
+/* A console that knows our party code or our listed game. First it shows the public key that its id is made of,
+ * then that it has the private one. Only then is it a peer, with a key that both have computed. */
 static void contact(int fd, mcd_request *req, mcd_response *res, uint32_t ip, int64_t deadline) {
-    char *head = malloc(MCD_HEADER_MAX + 1), key[MCD_TOKEN_CAP], mine[MCD_TOKEN_CAP], body[256];
+    char *head = malloc(MCD_HEADER_MAX + 1);
+    char key[MCD_TOKEN_CAP], mine[MCD_TOKEN_CAP], random[MCD_TOKEN_CAP], theirs[MCD_TOKEN_CAP] = "", want[MCD_TOKEN_CAP], id[37] = "";
     mcd_stream stream = { .fd = fd };
-    int status = head ? headers(&stream, req, head, deadline, false, NULL) : 500;
-    if (!status && (req->body_len >= sizeof(body) || mcd_stream_read(&stream, body, req->body_len, deadline))) status = 400;
-    cJSON *asked = status ? NULL : mcd_parse_json((unsigned char *)body, req->body_len);
-    const char *proof = mcd_js(asked, "proof");
+    cJSON *asked = NULL, *shown = NULL;
     const mcd_pair *old = mcd_pair_by_id(req->peer_id), *pair = NULL;
-    bool again = old && old->guest, game = mcd_tls_contact_kind(fd) == MCD_BY_GAME;
+    bool game = mcd_tls_contact_kind(fd) == MCD_BY_GAME;
     size_t strangers = 0;
     for (size_t i = 0; game && !old && i < MCD_PAIR_SLOTS; ++i) {
         const mcd_pair *other = mcd_pair_at(i);
         strangers += other && other->stranger;
     }
-    if (status || strcmp(req->path, CONTACT_PATH) || strcmp(req->method, "POST") || !mcd_token_hex(proof))
-        mcd_error(res, status ? status : 403, "contact", "Only a pair request is possible with a party code");
-    else if (old && mcd_pair_slot(old) < MCD_PAIRS_MAX)
-        mcd_error(res, 409, "contact", "This console is configured; it uses its own key");
-    else if (strangers >= MCD_STRANGERS_MAX)
-        mcd_error(res, 503, "contact", "Too many consoles are looking at this game");
-    else if (own_proof(req->peer_id, mine) || (again ? (strcpy(key, old->key), 0) : mcd_random_hex(key, 32)) ||
-             !(pair = mcd_pair_add(req->peer_id, ip, 0, key, proof)))
-        mcd_error(res, 409, "contact", "This console cannot be added");
-    else {
-        /* Who once showed the party code stays a friend. */
-        ((mcd_pair *)pair)->stranger = game && !(old && !old->stranger);
-        if (old && old != pair) mcd_http_retire(old);
-        if (mcd_tls_contact_kind(fd) == MCD_BY_CALL) mcd_tracker_arrived(req->peer_id);
-        cJSON *o = cJSON_CreateObject();
-        cJSON_AddStringToObject(o, "key", key);
-        cJSON_AddStringToObject(o, "proof", mine);
-        mcd_json(res, 200, o);
-        mcd_log("http", "a console introduced itself");
+    int status = head ? contact_read(&stream, req, head, deadline, &asked) : 500;
+    const char *public = mcd_js(asked, "public");
+    snprintf(theirs, sizeof(theirs), "%s", mcd_js(asked, "random"));
+    if (!status && mcd_token_hex(public)) mcd_keys_id(public, id);
+    if (status || !mcd_token_hex(theirs) || strcmp(id, req->peer_id)) {
+        mcd_error(res, status ? status : 403, "contact", "This is not the console with that id");
+        goto done;
     }
+    if (old && mcd_pair_slot(old) < MCD_PAIRS_MAX) { mcd_error(res, 409, "contact", "This console is configured; it uses its own key"); goto done; }
+    if (strangers >= MCD_STRANGERS_MAX) { mcd_error(res, 503, "contact", "Too many consoles are looking at this game"); goto done; }
+    cJSON *o = cJSON_CreateObject();
+    if (mcd_keys_public(mcd_self.token, mine) || mcd_random_hex(random, 32) || mcd_keys_pair(public, mcd_self.id, id, key) ||
+        mcd_keys_proof(key, "guest", random, theirs, want)) { cJSON_Delete(o); mcd_error(res, 500, "contact", "No key"); goto done; }
+    cJSON_AddStringToObject(o, "public", mine);
+    cJSON_AddStringToObject(o, "random", random);
+    mcd_json(res, 200, o);
+    bool sent = respond(fd, res, true);
+    free(res->body); memset(res, 0, sizeof(*res));
+    if (!sent) goto closed;
+    status = contact_read(&stream, req, head, deadline, &shown);
+    if (status || !mcd_secret_equal(mcd_js(shown, "proof"), want)) {
+        mcd_error(res, status ? status : 403, "contact", "This is not the console with that id");
+        goto done;
+    }
+    if (mcd_keys_proof(key, "host", random, theirs, mine) || !(pair = mcd_pair_add(id, ip, 0, key))) {
+        mcd_error(res, 409, "contact", "This console cannot be added");
+        goto done;
+    }
+    /* Who once showed the party code stays a friend. */
+    ((mcd_pair *)pair)->stranger = game && !(old && !old->stranger);
+    if (old && old != pair) mcd_http_retire(old);
+    if (mcd_tls_contact_kind(fd) == MCD_BY_CALL) mcd_tracker_arrived(id);
+    o = cJSON_CreateObject();
+    cJSON_AddStringToObject(o, "proof", mine);
+    mcd_json(res, 200, o);
+    mcd_log("http", "a console introduced itself");
+done:
     respond(fd, res, false);
-    mbedtls_platform_zeroize(key, sizeof(key));
-    cJSON_Delete(asked);
+closed:
+    mbedtls_platform_zeroize(key, sizeof(key)); mbedtls_platform_zeroize(want, sizeof(want));
+    cJSON_Delete(asked); cJSON_Delete(shown);
     free(head);
 }
 static void *worker(void *arg) {
@@ -563,17 +594,14 @@ next:;
     int status = head ? headers(&stream, req, head, deadline, false, NULL) : 500;
     bool authorized = !status && authorize(req, res);
     if (authorized && req->body_len) {
-        req->body = malloc(req->body_len + 1);
-        if (!req->body) status = 500;
-        else if (mcd_stream_read(&stream, req->body, req->body_len, deadline)) status = 400;
-        else req->body[req->body_len] = 0;
+        status = read_body(&stream, req, deadline);
     }
     if (authorized && !status && !strcmp(req->path, PARK_PATH)) {
         const mcd_pair *pair = mcd_pair_by_id(req->peer_id);
         if (!pair || !pair->guest || strcmp(req->method, "POST")) mcd_error(res, 403, "peer", "Only an unreachable peer may wait here");
         else {
             static const char ready[] = "HTTP/1.1 200 Response\r\nContent-Length: 0\r\n\r\n";
-            if (!mcd_send_all(fd, ready, sizeof(ready) - 1, deadline) && park(fd, req->peer_id)) fd = -1;
+            if (!mcd_send_all(fd, ready, sizeof(ready) - 1, deadline) && park(fd, pair)) fd = -1;
             goto done;
         }
     }
@@ -678,9 +706,10 @@ static void serve(int fd, struct sockaddr_in address) {
     pthread_mutex_lock(&workers_mu);
     int slot = 0; while (slot < WORKERS && workers[slot] >= 0) ++slot;
     unsigned source_active = 0, strangers = 0, consoles = 0;
+    bool met = false; /* it introduced itself, and now joins and opens its waiting connections */
     for (size_t i = 0; remote && i < MCD_PAIR_SLOTS; ++i) {
         const mcd_pair *pair = mcd_pair_at(i);
-        if (pair && pair->ipv4 == address.sin_addr.s_addr) ++consoles; /* several in one home */
+        if (pair && pair->ipv4 == address.sin_addr.s_addr) { met = true; if (!pair->stranger) ++consoles; } /* several in one home */
     }
     if (!consoles) consoles = 1;
     if (remote) for (int i = 0; i < WORKERS; ++i) {
@@ -689,8 +718,8 @@ static void serve(int fd, struct sockaddr_in address) {
         if (!worker_known[i]) ++strangers;
     }
     /* A dialing peer renews its waiting connections next to its own requests. */
-    if (slot == WORKERS || (remote && (remote_active >= 12 || source_active >= (guests ? consoles * (2u + PARK_LINKS) : 2u) ||
-                                     (!known && guests && strangers >= 4)))) { /* half stays free for our party */
+    if (slot == WORKERS || (remote && (remote_active >= 12 || source_active >= (guests && met ? consoles * (2u + PARK_LINKS) : 2u) ||
+                                     (!known && guests && strangers >= 6)))) { /* half stays free for our party */
         unsigned total = active;
         pthread_mutex_unlock(&workers_mu); close(fd);
         mcd_log("http", "connection refused remote=%d from_source=%u active=%u", remote, source_active, total);
@@ -699,7 +728,7 @@ static void serve(int fd, struct sockaddr_in address) {
     workers[slot] = fd; remote_worker[slot] = remote; worker_known[slot] = known; worker_ip[slot] = address.sin_addr.s_addr; ++active;
     if (remote) ++remote_active;
     pthread_t thread;
-    if (pthread_create(&thread, NULL, worker, (void *)(intptr_t)slot)) {
+    if (mcd_thread(&thread, worker, (void *)(intptr_t)slot)) {
         workers[slot] = -1; --active; if (remote) --remote_active; close(fd);
     }
     else pthread_detach(thread);
@@ -817,31 +846,47 @@ static int open_link(const mcd_pair *peer, int64_t deadline, int *slot, const ch
     errno = error;
     return -1;
 }
+/* Sends one JSON object of a first contact and returns the answer. */
+static cJSON *contact_ask(mcd_stream *stream, const char *name, const char *value, const char *random, int64_t deadline) {
+    cJSON *o = cJSON_CreateObject(), *answer = NULL;
+    cJSON_AddStringToObject(o, name, value);
+    if (random) cJSON_AddStringToObject(o, "random", random);
+    char *text = cJSON_PrintUnformatted(o), *head = malloc(MCD_HEADER_MAX + 1), ask[CONTACT_BODY + 128], body[CONTACT_BODY];
+    mcd_request *reply = calloc(1, sizeof(*reply));
+    int status = 0;
+    cJSON_Delete(o);
+    if (text && head && reply) {
+        int n = snprintf(ask, sizeof(ask), "POST " CONTACT_PATH " HTTP/1.1\r\nHost: peer\r\nContent-Length: %zu\r\n\r\n%s", strlen(text), text);
+        if (n > 0 && (size_t)n < sizeof(ask) && !mcd_send_all(stream->fd, ask, (size_t)n, deadline) &&
+            !headers(stream, reply, head, deadline, true, &status) && status == 200 && reply->body_len < sizeof(body) &&
+            !mcd_stream_read(stream, body, reply->body_len, deadline) && !stream->pending_len) answer = mcd_parse_json((unsigned char *)body, reply->body_len);
+    }
+    stream->pending_len = 0;
+    free(text); free(head); free(reply);
+    return answer;
+}
 int mcd_http_contact(const char *host_id, const struct sockaddr_in *address, mcd_contact_kind kind,
-                     const unsigned char secret[32], char key[MCD_TOKEN_CAP], char proof[MCD_TOKEN_CAP]) {
-    char mine[MCD_TOKEN_CAP], ask[256];
-    if (own_proof(host_id, mine)) return -1;
-    int size = snprintf(ask, sizeof(ask), "POST " CONTACT_PATH " HTTP/1.1\r\nHost: peer\r\nContent-Length: %d\r\n\r\n"
-                        "{\"proof\":\"%s\"}", MCD_TOKEN_CAP - 1 + 12, mine);
-    int slot, result = -1, status = 0;
+                     const unsigned char secret[32], char key[MCD_TOKEN_CAP]) {
+    char mine[MCD_TOKEN_CAP], random[MCD_TOKEN_CAP], proof[MCD_TOKEN_CAP], want[MCD_TOKEN_CAP], id[37] = "";
+    if (mcd_keys_public(mcd_self.token, mine) || mcd_random_hex(random, 32)) return -1;
+    int slot, result = -1;
     int64_t deadline = mcd_deadline(5000);
     int fd = mcd_http_connect(address, deadline, &slot);
     if (fd < 0) return -1;
-    mcd_request *reply = calloc(1, sizeof(*reply));
-    char *head = malloc(MCD_HEADER_MAX + 1), body[256];
     mcd_stream stream = { .fd = fd };
-    if (reply && head && !mcd_tls_open_code(fd, mcd_self.id, host_id, kind, secret, deadline) &&
-        !mcd_send_all(fd, ask, (size_t)size, deadline) &&
-        !headers(&stream, reply, head, deadline, true, &status) && status == 200 && reply->body_len < sizeof(body) &&
-        !mcd_stream_read(&stream, body, reply->body_len, deadline)) {
-        cJSON *o = mcd_parse_json((unsigned char *)body, reply->body_len);
-        const char *given = mcd_js(o, "key"), *shown = mcd_js(o, "proof");
-        if (mcd_token_hex(given) && mcd_token_hex(shown)) { strcpy(key, given); strcpy(proof, shown); result = 0; }
+    cJSON *host = NULL, *shown = NULL;
+    if (!mcd_tls_open_code(fd, mcd_self.id, host_id, kind, secret, deadline) && (host = contact_ask(&stream, "public", mine, random, deadline))) {
+        const char *public = mcd_js(host, "public"), *theirs = mcd_js(host, "random");
+        if (mcd_token_hex(public)) mcd_keys_id(public, id);
+        if (!strcmp(id, host_id) && mcd_token_hex(theirs) && !mcd_keys_pair(public, host_id, mcd_self.id, key) &&
+            !mcd_keys_proof(key, "guest", theirs, random, proof) && !mcd_keys_proof(key, "host", theirs, random, want) &&
+            (shown = contact_ask(&stream, "proof", proof, NULL, deadline)) &&
+            mcd_secret_equal(mcd_js(shown, "proof"), want)) result = 0;
         else errno = EPROTO;
-        cJSON_Delete(o);
     }
     int error = errno;
-    free(head); free(reply);
+    if (result) mbedtls_platform_zeroize(key, MCD_TOKEN_CAP);
+    cJSON_Delete(host); cJSON_Delete(shown);
     untrack(slot, fd);
     errno = error;
     return result;
@@ -886,6 +931,7 @@ again:;
     }
     /* Our peer always supplies an explicit length; redirects are never followed. */
     if (!*mcd_header_get(reply, "Content-Length") || (res->status >= 300 && res->status < 400)) goto done;
+    if (reply->body_len > body_max(path)) { errno = EMSGSIZE; goto done; }
     res->body = malloc(reply->body_len + 1); if (!res->body) goto done;
     if (mcd_stream_read(&stream, res->body, reply->body_len, deadline)) goto done;
     res->body[reply->body_len] = 0; res->body_len = reply->body_len;
@@ -893,7 +939,7 @@ again:;
     result = 0;
     if (keep_alive(reply) && !stream.pending_len) {
         release(slot);
-        kept = peer->guest ? park(fd, peer->id) : keep_link(peer, fd);
+        kept = peer->guest ? park(fd, peer) : keep_link(peer, fd);
         if (!kept) { drop_link(fd); kept = true; }
     }
 done:
@@ -926,10 +972,7 @@ static bool answer(int fd, const mcd_pair *peer) {
         int status = headers(&stream, req, head, deadline, false, NULL);
         bool authorized = !status && authorize(req, res);
         if (authorized && req->body_len) {
-            req->body = malloc(req->body_len + 1);
-            if (!req->body) status = 500;
-            else if (mcd_stream_read(&stream, req->body, req->body_len, deadline)) status = 400;
-            else req->body[req->body_len] = 0;
+            status = read_body(&stream, req, deadline);
         }
         if (status) mcd_error(res, status, "request", "Invalid HTTP request");
         else if (authorized) route_authorized(req, res, &stream);
@@ -952,7 +995,8 @@ static void *dial(void *arg) {
         if (!mcd_party_online()) { failures = 0; nap(500); continue; }
         int slot; const char *stage;
         int fd = open_link(peer, mcd_deadline(IO_TIMEOUT), &slot, &stage);
-        bool ready = false;
+        bool ready = false, served = false;
+        int64_t since = mcd_deadline(0);
         if (fd >= 0) {
             static const char wait[] = "POST " PARK_PATH " HTTP/1.1\r\nHost: peer\r\nContent-Length: 0\r\n\r\n";
             char head[512]; size_t used = 0;
@@ -966,10 +1010,14 @@ static void *dial(void *arg) {
             }
             if (ready) {
                 failures = 0;
-                while (!mcd_wait_fd(fd, POLLIN, mcd_deadline(PARK_LIFE_MS)) && mcd_pair_live(peer) && answer(fd, peer)) {}
+                while (!mcd_wait_fd(fd, POLLIN, mcd_deadline(PARK_LIFE_MS)) && mcd_pair_live(peer)) {
+                    served = true;
+                    if (!answer(fd, peer)) break;
+                }
             }
             untrack(slot, fd);
         }
+        if (ready && !served && mcd_deadline(0) - since < 1000) nap(1000); /* it hangs up at once */
         if (!ready) {
             if (!failures) mcd_log("http", "cannot wait at peer stage=%s errno=%d", fd < 0 ? stage : "park", errno);
             if (failures < 5) ++failures;
@@ -984,7 +1032,7 @@ int mcd_http_dial_pair(const mcd_pair *pair) {
     for (int link = 0; link < PARK_LINKS; ++link) {
         pthread_t thread;
         ++dialers; mcd_pair_hold(pair, 1);
-        if (stopping || pthread_create(&thread, NULL, dial, (void *)pair)) { mcd_pair_hold(pair, -1); --dialers; return -1; }
+        if (stopping || mcd_thread(&thread, dial, (void *)pair)) { mcd_pair_hold(pair, -1); --dialers; return -1; }
         pthread_detach(thread);
     }
     return 0;

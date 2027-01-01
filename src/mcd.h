@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <pthread.h>
 #include "cJSON.h"
 
 #define MCD_NAME "mcd2-server"
@@ -33,7 +34,6 @@ typedef struct {
     bool guest;    /* Unreachable console: it dials us; ipv4 follows its authenticated connections. */
     bool dial;     /* We keep connections to it, because it cannot reach us. */
     bool stranger; /* Introduced by our server for a public game, not by a party code. */
-    char proof[MCD_TOKEN_CAP]; /* Party code pairs: what only the console with this id can show us. */
 } mcd_pair;
 
 typedef struct {
@@ -92,15 +92,15 @@ const mcd_pair *mcd_pair_by_url(const char *url);
 /* Live pair in this slot or NULL: configured ones first, then those from party codes. */
 const mcd_pair *mcd_pair_at(size_t slot);
 size_t mcd_pair_slot(const mcd_pair *pair);
-/* Add a pair made from a party code. port 0: a guest, which dials us. An id in a
- * code handshake is only a claim: a live pair with that id is replaced only for the
- * same proof, and kept when nothing changed. NULL when refused or without room.
+/* Add a pair made from a party code. port 0: a guest, which dials us. The caller has
+ * checked the id (keys.h). A live pair with that id is kept when nothing changed. NULL without room.
  * Pair pointers stay readable for a minute after retiring, or as long as held. */
-const mcd_pair *mcd_pair_add(const char *id, uint32_t ipv4, int port, const char *key, const char *proof);
+const mcd_pair *mcd_pair_add(const char *id, uint32_t ipv4, int port, const char *key);
 void mcd_pair_retire(const mcd_pair *pair);
 bool mcd_pair_live(const mcd_pair *pair);
 void mcd_pair_hold(const mcd_pair *pair, int change);
 int mcd_identity_init(void);
+int mcd_thread(pthread_t *thread, void *(*run)(void *), void *arg);
 void mcd_identity_account_name(void);
 int mcd_random_hex(char *dst, size_t bytes);
 void mcd_uuid(char out[37]);
@@ -145,6 +145,7 @@ int mcd_ws_event(const char *topic, const char *event, const cJSON *body);
 
 bool mcd_login_route(const mcd_request *req, mcd_response *res);
 int mcd_characters_init(void);
+int mcd_characters_restore(void); /* before anybody connects */
 bool mcd_characters_route(const mcd_request *req, mcd_response *res);
 /* Return a new character metadata object for our current hero, or NULL. */
 cJSON *mcd_character_selected(void);

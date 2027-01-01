@@ -324,7 +324,7 @@ int mcd_portmap_start(void)
 {
     if (!mcd_cfg.port_map[0] || mcd_cfg.offline || running) return 0;
     stop = settled = false;
-    if (pthread_create(&thread, NULL, work, NULL)) return -1;
+    if (mcd_thread(&thread, work, NULL)) return -1;
     running = true;
     return 0;
 }

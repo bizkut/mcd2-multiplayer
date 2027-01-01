@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -48,6 +49,15 @@
 #define RETURN_SAVED_MS 2500  /* instead, when a save arrived just before we heard of it */
 #define RETURN_SETTLE_MS 1000 /* quiet time after the last one */
 #define BINDING_MAX MCD_PEER_CHARACTERS_MAX
+#define BINDING_SHARE (BINDING_MAX / (MCD_PEERS_MAX - 1)) /* for one console */
+#define ANSWER_MAX (64u * 1024) /* JSON of another console */
+#define HERO_MAX (12u * 1024)   /* of this, for one hero: four of them must fit */
+#define QUEUE_MAX 32            /* batches; then other consoles have to wait */
+#define OUTBOX_MAX 8
+#define ANSWER_MS 1000        /* for another console to take our answer, before the news goes on without it */
+#define GRANTS_MS 12000       /* for all guests to hand over their heroes, a little more than one call may take */
+#define HURRY_MS 10000        /* no player causes more than so many commands in this time */
+#define HURRY_MAX 40
 
 enum { LOCAL = 1, REMOTE = 2 };
 enum { BRIDGE_NONE, BRIDGE_HOST, BRIDGE_CLIENT };
@@ -68,12 +78,24 @@ typedef struct {
 
 typedef struct batch {
     struct batch *next;
-    bool ready;
+    bool ready;               /* the HTTP answer that it must follow was sent */
+    bool done;                /* delivered before that, see until; release() frees it */
+    int64_t until;            /* another console gets the answer: do not wait longer */
     size_t count;
     push pushes[24];
     uint64_t arm_start;
     char arm_match[37];
 } batch;
+
+/* Pushes on their way to one console. Each has its own sender, so that a console that
+ * answers slowly holds up neither our game nor the others. */
+typedef struct outbox {
+    struct outbox *next;
+    char user[MCD_ID_CAP];
+    bool sending;
+    size_t count;
+    push pushes[OUTBOX_MAX];
+} outbox;
 
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 /* Bridge operations may handshake/join threads. Never acquire this with mu held.
@@ -82,7 +104,7 @@ static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t bridge_mu = PTHREAD_MUTEX_INITIALIZER;
 static char running_game[37];
 static int running_role, running_native;
-static pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t wake = PTHREAD_COND_INITIALIZER, granted = PTHREAD_COND_INITIALIZER;
 static struct {
     cJSON *party, *pending_character, *pending_guests;
     char coordinator[MCD_ID_CAP];  /* empty means this console is authoritative */
@@ -93,6 +115,9 @@ static struct {
         uint64_t grant_request;    /* newest request to it, from grant_serial */
         bool reachable;            /* from the Internet, by its own word */
         bool absent;               /* after a change of host: has not found us yet */
+        bool lagging;              /* gets no party news before its next ping */
+        int64_t hurry_at;          /* start of the time in which we count its commands */
+        unsigned commands;
     } remotes[MCD_PEERS_MAX];
     char departed[MCD_ID_CAP];    /* most recent local leave, for HTTP retries */
     char removed[MCD_ID_CAP];     /* most recently kicked member */
@@ -101,7 +126,7 @@ static struct {
     int64_t match_at, match_until, probe_at;
     char last_code[16];
     char prior_type[16];           /* the player's choice, while a found game is public */
-    char barred[8][MCD_ID_CAP];    /* strangers that were kicked */
+    char barred[8][MCD_ID_CAP];    /* consoles that were kicked */
     size_t barred_next;
     uint64_t generation, epoch, grant_serial;
     binding bindings[BINDING_MAX];
@@ -135,7 +160,9 @@ static struct {
     int game_role, game_native, game_proxy;
     bool game_reconnect;
     batch *head, *tail;
+    size_t queued;
     bool draining;
+    outbox *outboxes;
 } state;
 
 static cJSON *get(const cJSON *o, const char *k) { return cJSON_GetObjectItemCaseSensitive(o, k); }
@@ -179,14 +206,20 @@ static bool seat(const char *user, bool take)
     }
     return false;
 }
-/* The best guest to take over; a good earlier choice is kept. */
+static bool stranger(const char *user)
+{
+    const mcd_pair *pair = mcd_pair_by_id(user);
+    return pair && pair->stranger;
+}
+/* The best guest to take over; a good earlier choice is kept. It learns the right to
+ * announce our code, so a stranger is taken only when no friend is there. */
 static const char *choose_heir(void)
 {
     const char *best = "";
     int score = -1;
     for (const cJSON *m = next_remote(NULL); m; m = next_remote(m)) {
         const char *user = mcd_js(m, "userId");
-        int s = 8 * eq(user, mcd_js(state.party, "ownerId")) + 4 * eq(mcd_js(m, "status"), "CONNECTED") +
+        int s = 16 * !stranger(user) + 8 * eq(user, mcd_js(state.party, "ownerId")) + 4 * eq(mcd_js(m, "status"), "CONNECTED") +
                 2 * state.remotes[remote_slot(user)].reachable + eq(user, state.heir);
         if (s > score) { score = s; best = user; }
     }
@@ -329,21 +362,100 @@ static bool party_type(const char *s)
     return eq(s, "PRIVATE") || eq(s, "PUBLIC") || eq(s, "FRIENDS");
 }
 
-static bool loadout_valid(const cJSON *list)
-{
-    if (!cJSON_IsArray(list) || cJSON_GetArraySize(list) > 64) return false;
-    cJSON *x;
-    cJSON_ArrayForEach(x, list) {
-        if (!cJSON_IsString(get(x, "type")) || !cJSON_IsString(get(x, "value")) ||
-            strlen(mcd_js(x, "type")) > 128 || strlen(mcd_js(x, "value")) > 1024)
-            return false;
-    }
-    return true;
-}
+/* JSON of another console is never kept or passed on: rebuild() makes a new object of
+ * these fields. Others are left out; one of the wrong type makes the message invalid,
+ * because our game drops a whole message for it. */
+enum { ID, TEXT, NUMBER, BOOL, OBJECT, LIST };
+typedef struct field {
+    const char *name;
+    int kind;
+    double max;             /* bytes of a text, size of a whole number, entries of a list */
+    const struct field *of; /* fields of an object, or what each entry of a list is */
+    bool need;
+} field;
+#define WHOLE_MAX 9007199254740991.0
 
-static bool character_valid(const cJSON *data)
+static const field id_item = {NULL, ID, 0, NULL, true};
+static const field region_item = {NULL, TEXT, 63, NULL, true};
+static const field loadout_fields[] = {{"type", TEXT, 128, NULL, true}, {"value", TEXT, 1024, NULL, true}, {0}};
+static const field loadout_item = {NULL, OBJECT, 0, loadout_fields, true};
+static const field hero_fields[] = {{"characterId", ID, 0, NULL, true}, {"loadout", LIST, 64, &loadout_item, true}, {0}};
+static const field hero_item = {NULL, OBJECT, 0, hero_fields, true};
+static const field name_fields[] = {{"platformName", TEXT, 63, NULL, true}, {"publisherName", TEXT, 63, NULL, true}, {0}};
+static const field member_fields[] = {
+    {"id", ID, 0, NULL, true}, {"userId", ID, 0, NULL, false}, {"profileId", ID, 0, NULL, false},
+    {"position", NUMBER, MCD_PEERS_MAX, NULL, true}, {"platform", TEXT, 15, NULL, true}, {"platformId", ID, 0, NULL, true},
+    {"status", TEXT, 15, NULL, true}, {"profileNames", OBJECT, 0, name_fields, true},
+    {"characterData", OBJECT, 0, hero_fields, false},
+    {"hostId", ID, 0, NULL, false}, {"platformUserId", NUMBER, INT32_MAX, NULL, false}, {0}};
+static const field member_item = {NULL, OBJECT, 0, member_fields, true};
+static const field port_fields[] = {{"name", TEXT, 15, NULL, true}, {"port", NUMBER, 65535, NULL, true}, {"protocol", TEXT, 15, NULL, true}, {0}};
+static const field port_item = {NULL, OBJECT, 0, port_fields, true};
+static const field session_fields[] = {
+    {"ipV4Address", TEXT, 63, NULL, true}, {"region", TEXT, 31, NULL, true}, {"ports", LIST, 1, &port_item, true}, {0}};
+static const field party_fields[] = {
+    {"id", ID, 0, NULL, true}, {"ownerId", ID, 0, NULL, true}, {"type", TEXT, 15, NULL, true}, {"code", TEXT, 15, NULL, true},
+    {"version", NUMBER, WHOLE_MAX, NULL, true}, {"crossPlayEnabled", BOOL, 0, NULL, true},
+    {"partyMembers", LIST, MCD_PEERS_MAX, &member_item, true}, {"gameSession", OBJECT, 0, session_fields, false}, {0}};
+static const field details_fields[] = {{"errorCode", TEXT, 63, NULL, false}, {0}};
+static const field event_fields[] = {
+    {"party", OBJECT, 0, party_fields, false}, {"updatePartyMemberIds", LIST, MCD_PEERS_MAX, &id_item, false},
+    {"partyId", TEXT, MCD_ID_CAP - 1, NULL, false}, {"avgWaitTimeSeconds", NUMBER, INT32_MAX, NULL, false},
+    {"details", OBJECT, 0, details_fields, false}, {0}};
+static const field bridge_fields[] = {
+    {"identity", TEXT, 64, NULL, true}, {"psk", TEXT, 64, NULL, true}, {"hostIp", TEXT, 63, NULL, true}, {"port", NUMBER, 65535, NULL, true},
+    {"slot", NUMBER, 255, NULL, false}, {"sessionId", ID, 0, NULL, true}, {"userId", ID, 0, NULL, true}, {0}};
+static const field guest_fields[] = {
+    {"hostId", TEXT, MCD_ID_CAP - 1, NULL, false}, {"userId", TEXT, MCD_ID_CAP - 1, NULL, false}, {"name", TEXT, 63, NULL, false},
+    {"platformUserId", NUMBER, INT32_MAX, NULL, false}, {"characterData", OBJECT, 0, hero_fields, false}, {0}};
+static const field guest_item = {NULL, OBJECT, 0, guest_fields, true};
+static const field data_fields[] = {
+    {"characterId", ID, 0, NULL, false}, {"loadout", LIST, 64, &loadout_item, false}, {"connected", BOOL, 0, NULL, false},
+    {"newPartyType", TEXT, 15, NULL, false}, {"preferredRegions", LIST, 3, &region_item, false},
+    {"guestPartyMembers", LIST, MCD_PEERS_MAX - 1, &guest_item, false}, {0}};
+static const field request_fields[] = {
+    {"userId", ID, 0, NULL, true}, {"partyId", TEXT, MCD_ID_CAP - 1, NULL, false}, {"memberId", TEXT, MCD_ID_CAP - 1, NULL, false},
+    {"action", TEXT, 31, NULL, false}, {"target", TEXT, MCD_ID_CAP - 1, NULL, false}, {"code", TEXT, 15, NULL, false},
+    {"sessionId", TEXT, MCD_ID_CAP - 1, NULL, false}, {"identity", TEXT, 64, NULL, false},
+    {"topic", TEXT, 31, NULL, false}, {"event", TEXT, 63, NULL, false}, {"matchmaking", BOOL, 0, NULL, false},
+    {"handoff", BOOL, 0, NULL, false}, {"newParty", BOOL, 0, NULL, false}, {"reachable", BOOL, 0, NULL, false},
+    {"partyMembers", LIST, MCD_PEERS_MAX, &member_item, false}, {"grantParty", OBJECT, 0, party_fields, false},
+    {"body", OBJECT, 0, event_fields, false}, {"gameBridge", OBJECT, 0, bridge_fields, false}, {"data", OBJECT, 0, data_fields, false}, {0}};
+static const field request_item = {NULL, OBJECT, 0, request_fields, true};
+static const field grant_fields[] = {
+    {"characterId", ID, 0, NULL, true}, {"sessionId", ID, 0, NULL, true}, {"grant", TEXT, 64, NULL, true},
+    {"revision", NUMBER, WHOLE_MAX, NULL, true}, {"lastOperation", NUMBER, WHOLE_MAX, NULL, true},
+    {"lastOperationRevision", NUMBER, WHOLE_MAX, NULL, true}, {"lifetimeSeconds", NUMBER, WHOLE_MAX, NULL, true}, {0}};
+static const field grant_item = {NULL, OBJECT, 0, grant_fields, true};
+static const field answer_fields[] = {
+    {"party", OBJECT, 0, party_fields, false}, {"gameBridge", OBJECT, 0, bridge_fields, false},
+    {"characterGrants", LIST, MCD_PEERS_MAX, &grant_item, false}, {"partyId", TEXT, MCD_ID_CAP - 1, NULL, false},
+    {"userId", TEXT, MCD_ID_CAP - 1, NULL, false}, {"heir", TEXT, MCD_ID_CAP - 1, NULL, false}, {"codeOwner", TEXT, 64, NULL, false},
+    {"connected", BOOL, 0, NULL, false}, {"searching", BOOL, 0, NULL, false},
+    {"details", OBJECT, 0, details_fields, false}, {"errorMessage", TEXT, 255, NULL, false}, {0}};
+static const field answer_item = {NULL, OBJECT, 0, answer_fields, true};
+
+static cJSON *rebuild(const field *f, const cJSON *v)
 {
-    return cJSON_IsObject(data) && ident(mcd_js(data, "characterId")) && loadout_valid(get(data, "loadout"));
+    switch (f->kind) {
+    case ID: return cJSON_IsString(v) && ident(v->valuestring) ? cJSON_CreateString(v->valuestring) : NULL;
+    case TEXT: return cJSON_IsString(v) && strlen(v->valuestring) <= (size_t)f->max ? cJSON_CreateString(v->valuestring) : NULL;
+    case NUMBER: return cJSON_IsNumber(v) && fabs(v->valuedouble) <= f->max && trunc(v->valuedouble) == v->valuedouble ?
+                        cJSON_CreateNumber(v->valuedouble) : NULL;
+    case BOOL: return cJSON_IsBool(v) ? cJSON_CreateBool(cJSON_IsTrue(v)) : NULL;
+    }
+    bool list = f->kind == LIST, ok = true;
+    if (list ? !cJSON_IsArray(v) || cJSON_GetArraySize(v) > (int)f->max : !cJSON_IsObject(v)) return NULL;
+    cJSON *out = list ? cJSON_CreateArray() : cJSON_CreateObject(), *item;
+    const cJSON *x = v->child;
+    for (const field *g = f->of; ok && out && (list ? x != NULL : g->name != NULL); x = list ? x->next : NULL, g += !list) {
+        if (!list && !(x = get(v, g->name))) { ok = !g->need; continue; }
+        item = rebuild(g, x);
+        ok = item && (list ? cJSON_AddItemToArray(out, item) : cJSON_AddItemToObject(out, g->name, item));
+        if (!ok) cJSON_Delete(item);
+    }
+    if (!ok) { cJSON_Delete(out); out = NULL; }
+    return out;
 }
 
 static cJSON *character_data(const cJSON *metadata)
@@ -354,8 +466,9 @@ static cJSON *character_data(const cJSON *metadata)
     if (!list) list = get(get(metadata, "characterData"), "loadout");
     cJSON *out = cJSON_CreateObject();
     if (out) {
+        cJSON *loadout = rebuild(&hero_fields[1], list);
         cJSON_AddStringToObject(out, "characterId", id);
-        set(out, "loadout", loadout_valid(list) ? copy(list) : cJSON_CreateArray());
+        set(out, "loadout", loadout ? loadout : cJSON_CreateArray());
     }
     return out;
 }
@@ -549,26 +662,32 @@ static bool peer_address(const char *address)
     return strlen(address) == len && strncmp(address, host, len) == 0;
 }
 
+/* Another member has this id. Games compare them without regard to case. */
+static bool id_taken(const cJSON *party, const cJSON *except, const char *user)
+{
+    const cJSON *m;
+    cJSON_ArrayForEach(m, members(party))
+        if (m != except && (!strcasecmp(mcd_js(m, "userId"), user) || !strcasecmp(mcd_js(m, "id"), user))) return true;
+    return false;
+}
+
+/* The party consists of our own objects and of rebuilt ones, so all types are right. */
 static bool party_valid(const cJSON *party, const char *sender, bool keep_self)
 {
     const char *type = mcd_js(party, "type");
-    if (get(party, "gameBridge") || get(party, "psk") || get(party, "identity") ||
-        get(get(party, "gameSession"), "gameBridge") || get(get(party, "gameSession"), "psk") ||
-        !ident(mcd_js(party, "id")) || !bounded(mcd_js(party, "code"), 16) || !version(party) ||
+    if (!*mcd_js(party, "code") || !version(party) ||
         (!party_type(type) && !eq(type, "LOCKED")) || !cJSON_IsFalse(get(party, "crossPlayEnabled")) ||
-        !cJSON_IsArray(members(party)) || count_members(party) < 1 || count_members(party) > MCD_PEERS_MAX ||
+        count_members(party) < 1 || count_members(party) > MCD_PEERS_MAX ||
         !human(party, mcd_js(party, "ownerId")) || (keep_self && !human(party, mcd_self.id))) return false;
     cJSON *m;
     int pos = 1, own = 0, other = 0;
     cJSON_ArrayForEach(m, members(party)) {
         const char *id = mcd_js(m, "id"), *user = mcd_js(m, "userId"), *host = mcd_js(m, "hostId");
         cJSON *names = get(m, "profileNames"), *character = get(m, "characterData");
-        if (!ident(id) || find_member(party, id, false) != m || !eq(mcd_js(m, "platform"), "PLAYSTATION") ||
-            !bounded(mcd_js(m, "platformId"), MCD_ID_CAP) ||
+        if (find_member(party, id, false) != m || !eq(mcd_js(m, "platform"), "PLAYSTATION") ||
             (!eq(mcd_js(m, "status"), "CONNECTED") && !eq(mcd_js(m, "status"), "DISCONNECTED")) ||
             !int_value(get(m, "position"), pos, pos) ||
-            !bounded(mcd_js(names, "platformName"), 64) || !bounded(mcd_js(names, "publisherName"), 64) ||
-            (character && !character_valid(character))) return false;
+            !*mcd_js(names, "platformName") || !*mcd_js(names, "publisherName")) return false;
         ++pos;
         if (character) {
             cJSON *other_member;
@@ -580,7 +699,7 @@ static bool party_valid(const cJSON *party, const char *sender, bool keep_self)
         if (get(m, "hostId")) {
             const cJSON *parent = find_member(party, host, false);
             if (!parent || get(parent, "hostId") || !int_value(get(m, "platformUserId"), 0, INT32_MAX) ||
-                (*user && (!ident(user) || eq(user, mcd_self.id) || eq(user, sender)))) return false;
+                (*user && (eq(user, mcd_self.id) || eq(user, sender) || id_taken(party, m, user)))) return false;
             cJSON *other_member;
             cJSON_ArrayForEach(other_member, members(party)) {
                 if (other_member == m) continue;
@@ -592,7 +711,7 @@ static bool party_valid(const cJSON *party, const char *sender, bool keep_self)
             if (++own > 1) return false;
         } else if (eq(user, sender)) {
             if (++other > 1) return false;
-        } else if (!ident(user) || human(party, user) != m) return false;
+        } else if (human(party, user) != m) return false;
     }
     cJSON *session = get(party, "gameSession");
     return !session || (session_port(session) &&
@@ -621,6 +740,7 @@ static batch *reserve(void)
     if (state.tail) state.tail->next = b;
     else state.head = b;
     state.tail = b;
+    ++state.queued;
     return b;
 }
 
@@ -643,8 +763,8 @@ static void queue_one(batch *b, unsigned to, const char *user, const char *topic
 }
 
 /* REMOTE: every other console that is in the party now, except one. In a larger party
- * a console that does not answer is left out of party news, so that the others need not
- * wait for it; its own ping brings it up to date. */
+ * a console that does not answer is left out of party news; its own ping brings it up to
+ * date. */
 static void queue_except(batch *b, unsigned to, const char *except, const char *topic, const char *event, cJSON *body)
 {
     if (to & LOCAL) queue_one(b, LOCAL, "", topic, event, copy(body), false);
@@ -704,9 +824,7 @@ static cJSON *envelope(void)
 static bool peer_valid(const mcd_request *req, const cJSON *payload)
 {
     const char *user = mcd_js(payload, "userId");
-    return mcd_pair_by_id(req->peer_id) && ident(user) && !eq(user, mcd_self.id) &&
-        eq(user, req->peer_id) &&
-        !get(payload, "capability") && !get(payload, "callbackUrl");
+    return mcd_pair_by_id(req->peer_id) && !eq(user, mcd_self.id) && eq(user, req->peer_id);
 }
 
 static bool peer_call(const char *recipient, const char *route, cJSON *owned_request, mcd_response *res)
@@ -722,7 +840,19 @@ static bool peer_call(const char *recipient, const char *route, cJSON *owned_req
 
 static cJSON *response_json(const mcd_response *r)
 {
-    return r->body ? cJSON_ParseWithLength((const char *)r->body, r->body_len) : NULL;
+    cJSON *raw = r->body_len <= ANSWER_MAX ? mcd_parse_json(r->body, r->body_len) : NULL;
+    cJSON *answer = rebuild(&answer_item, raw);
+    cJSON_Delete(raw);
+    return answer;
+}
+
+/* The start of an answer for the log, without line breaks. */
+static const char *printable(const mcd_response *r, char out[121])
+{
+    size_t n = 0;
+    for (; n < 120 && n < r->body_len; ++n) out[n] = r->body[n] >= ' ' && r->body[n] < 127 ? (char)r->body[n] : '?';
+    out[n] = 0;
+    return out;
 }
 
 static const char *member_owner(const cJSON *, const cJSON *);
@@ -737,7 +867,7 @@ static int console_characters(const cJSON *party, const char *owner, char ids[MC
     cJSON *m;
     cJSON_ArrayForEach(m, members(party)) {
         if (m != root && !eq(mcd_js(m, "hostId"), mcd_js(root, "id"))) continue;
-        if (n == MCD_PEERS_MAX || !character_valid(get(m, "characterData"))) return -1;
+        if (n == MCD_PEERS_MAX || !get(m, "characterData")) return -1;
         snprintf(ids[n++], MCD_ID_CAP, "%s", mcd_js(get(m, "characterData"), "characterId"));
     }
     return n;
@@ -767,6 +897,14 @@ static cJSON *server_requested(void)
     return body;
 }
 
+static bool grant_issued(const char *host, const char *session, const char *character)
+{
+    for (size_t i = 0; i < MCD_PEERS_MAX; ++i)
+        if (eq(state.issued[i].host, host) && eq(state.issued[i].session, session) &&
+            !strcasecmp(state.issued[i].character, character)) return true;
+    return false;
+}
+
 static cJSON *issue_grants_locked(const char *host, const char *session, const cJSON *approved)
 {
     if (!mcd_pair_by_id(host) || eq(host, mcd_self.id) || !ident(session) || strlen(session) >= 37 ||
@@ -776,10 +914,7 @@ static cJSON *issue_grants_locked(const char *host, const char *session, const c
     char ids[MCD_PEERS_MAX][MCD_ID_CAP];
     int count = console_characters(approved, mcd_self.id, ids);
     bool existing[MCD_PEERS_MAX] = {false};
-    for (int i = 0; i < count; ++i)
-        for (size_t j = 0; j < MCD_PEERS_MAX; ++j)
-            if (eq(state.issued[j].host, host) && eq(state.issued[j].session, session) &&
-                !strcasecmp(state.issued[j].character, ids[i])) existing[i] = true;
+    for (int i = 0; i < count; ++i) existing[i] = grant_issued(host, session, ids[i]);
     if (!eq(state.game_id, session)) {
         bridge_invalidate_locked();
         snprintf(state.game_id, sizeof(state.game_id), "%s", session);
@@ -799,8 +934,9 @@ static cJSON *issue_grants_locked(const char *host, const char *session, const c
     valid = valid && epoch == state.epoch && console_selection_current(approved) &&
             (eq(state.coordinator, host) || (state.moving && eq(state.join_host, host)));
     if (!valid) {
-        for (int i = 0; i < cJSON_GetArraySize(grants); ++i)
-            if (!existing[i]) mcd_character_grant_retire(host, ids[i], session, 0);
+        /* We may have left meanwhile: that retired an older grant, and this request renewed it. */
+        for (int i = 0; i < count; ++i)
+            if (!grant_issued(host, session, ids[i])) mcd_character_grant_retire(host, ids[i], session, existing[i] ? 120 : 0);
         cJSON_Delete(grants);
         return NULL;
     }
@@ -842,6 +978,32 @@ static bool grants_current_locked(const char *owner, const char *session)
     return true;
 }
 
+static void release_binding(size_t i)
+{
+    mcd_peer_release(state.bindings[i].user, state.bindings[i].character, state.bindings[i].session);
+    memset(&state.bindings[i], 0, sizeof(state.bindings[i]));
+}
+
+/* A console that comes and goes with new heroes cannot fill the table for the others: its
+ * own oldest departed heroes make room. */
+static void limit_bindings(const char *owner, const char *session, char ids[MCD_PEERS_MAX][MCD_ID_CAP], int count)
+{
+    for (;;) {
+        int held = count;
+        size_t oldest = BINDING_MAX;
+        for (size_t j = 0; j < BINDING_MAX; ++j) {
+            const binding *b = &state.bindings[j];
+            bool wanted = !eq(b->user, owner);
+            for (int i = 0; i < count; ++i) if (eq(b->session, session) && !strcasecmp(b->character, ids[i])) wanted = true;
+            if (wanted) continue;
+            ++held;
+            if (b->until && (oldest == BINDING_MAX || b->until < state.bindings[oldest].until)) oldest = j;
+        }
+        if (held <= BINDING_SHARE || oldest == BINDING_MAX) return;
+        release_binding(oldest);
+    }
+}
+
 static bool import_grants_locked(const char *owner, const char *session, const cJSON *grants, bool replace)
 {
     char ids[MCD_PEERS_MAX][MCD_ID_CAP];
@@ -856,6 +1018,7 @@ static bool import_grants_locked(const char *owner, const char *session, const c
                 !strcasecmp(mcd_js(g, "characterId"), ids[i])) ++matches;
         if (matches != 1) return false;
     }
+    limit_bindings(owner, session, ids, count);
     size_t free_slots = 0, needed = 0;
     for (size_t j = 0; j < BINDING_MAX; ++j) if (!state.bindings[j].user[0]) ++free_slots;
     for (int i = 0; i < count; ++i) {
@@ -928,7 +1091,7 @@ static bool bridge_host_descriptor(const char *game, const char *user, const cha
     cJSON *hero_member;
     cJSON_ArrayForEach(hero_member, members(state.party)) {
         if (hero_member != human(state.party, user) && !eq(mcd_js(hero_member, "hostId"), root)) continue;
-        if (hero_count == MCD_PEERS_MAX || !character_valid(get(hero_member, "characterData"))) { hero_count = 0; break; }
+        if (hero_count == MCD_PEERS_MAX || !get(hero_member, "characterData")) { hero_count = 0; break; }
         snprintf(hero_members[hero_count], MCD_ID_CAP, "%s", mcd_js(hero_member, "id"));
         snprintf(hero_characters[hero_count], MCD_ID_CAP, "%s", mcd_js(get(hero_member, "characterData"), "characterId"));
         snprintf(hero_net_ids[hero_count], MCD_ID_CAP, "%s", mcd_js(hero_member, "userId"));
@@ -1025,9 +1188,8 @@ static bool bridge_client_locked(const cJSON *descriptor)
         cJSON_AddStringToObject(request, "identity", mcd_js(private, "identity"));
         mcd_response response = {0};
         bool rotated = peer_call(recipient, PEER_ROOT "bridge-reconnect", request, &response) && response.status == 200;
-        if (!rotated)
-            mcd_log("party", "bridge-reconnect rejected status=%d body=%.120s", response.status,
-                    response.body ? (const char *)response.body : "");
+        char text[121];
+        if (!rotated) mcd_log("party", "bridge-reconnect rejected status=%d body=%s", response.status, printable(&response, text));
         cJSON *reply = rotated ? response_json(&response) : NULL;
         const cJSON *next = get(reply, "gameBridge");
         rotated = rotated && eq(mcd_js(next, "sessionId"), game) &&
@@ -1164,13 +1326,12 @@ static bool drop_guest(batch *b, const char *user)
     return true;
 }
 
-static void deliver(const push *e)
+/* Send to another console. False when it did not answer at all. */
+static bool deliver(const push *e)
 {
-    if (e->to & LOCAL) local_event(e);
-    if (!(e->to & REMOTE)) return;
     const char *peer = e->user;
     cJSON *req = envelope();
-    if (!req) return;
+    if (!req) return false;
     cJSON_AddStringToObject(req, "topic", e->topic);
     cJSON_AddStringToObject(req, "event", e->event);
     if (e->handoff) cJSON_AddBoolToObject(req, "handoff", true);
@@ -1201,12 +1362,12 @@ static void deliver(const push *e)
             }
             pthread_mutex_unlock(&mu);
             if (failed) release(failed);
-            return; /* no authenticated tunnel means no raw ServerReady fallback */
+            return true; /* no authenticated tunnel means no raw ServerReady fallback */
         }
         set(req, "gameBridge", descriptor);
     }
     mcd_response res = {0};
-    bool accepted = peer_call(peer, PEER_ROOT "event", req, &res) && res.status == 200;
+    bool reached = peer_call(peer, PEER_ROOT "event", req, &res), accepted = reached && res.status == 200;
     if (starting_request) {
         cJSON *answer = accepted ? response_json(&res) : NULL;
         pthread_mutex_lock(&mu);
@@ -1216,15 +1377,17 @@ static void deliver(const push *e)
             failed = reserve();
             if (failed && !drop_guest(failed, peer)) start_failed(failed);
         }
+        pthread_cond_broadcast(&granted);
         pthread_mutex_unlock(&mu);
         cJSON_Delete(answer);
         bridge_cleanup();
         if (failed) release(failed);
     }
-    if (!accepted) mcd_log("warn", "LAN party event %s/%s could not be delivered status=%d body=%.120s",
-                            e->topic, e->event, res.status, res.body ? (const char *)res.body : "");
+    char text[121];
+    if (!accepted) mcd_log("warn", "LAN party event %s/%s could not be delivered status=%d body=%s",
+                            e->topic, e->event, res.status, printable(&res, text));
     free(res.body);
-    if (!e->handoff) return;
+    if (!e->handoff) return reached;
     pthread_mutex_lock(&mu);
     const cJSON *p = get(e->body, "party");
     if (accepted) {
@@ -1249,42 +1412,153 @@ static void deliver(const push *e)
         state.handoff_at = ms_now(CLOCK_MONOTONIC) + PROBE_MS;
     }
     pthread_mutex_unlock(&mu);
+    return reached;
 }
 
-/* Reserve batches in mutation order; HTTP callbacks only release their own batch.
- * The drainer does not hold mu during websocket callbacks or LAN I/O. */
-static void release(void *arg)
+static bool obsolete(const push *e)
 {
-    bridge_cleanup();
-    batch *ready = arg;
+    const cJSON *party = get(e->body, "party");
+    bool ours = eq(mcd_js(party, "id"), pid());
+    return e->epoch != state.epoch || (get(party, "gameSession") && !eq(e->game_id, state.game_id)) ||
+        ((e->to & LOCAL) && party && !eq(e->event, "SelfKicked") && !ours) ||
+        (eq(e->event, "ServerRequested") && e->generation != state.generation);
+}
+
+/* Party news may be left out: the next ping of that console brings it the whole party. */
+static bool is_news(const push *e)
+{
+    return eq(e->topic, "Party") && !e->handoff && !eq(e->event, "SelfKicked");
+}
+static void lag(outbox *o)
+{
+    size_t kept = 0;
+    if (human(state.party, o->user)) state.remotes[remote_slot(o->user)].lagging = true;
+    for (size_t i = 0; i < o->count; ++i) {
+        if (is_news(&o->pushes[i])) cJSON_Delete(o->pushes[i].body);
+        else o->pushes[kept++] = o->pushes[i];
+    }
+    o->count = kept;
+}
+
+static outbox *find_outbox(const char *user)
+{
+    outbox *o = state.outboxes;
+    while (o && !eq(o->user, user)) o = o->next;
+    return o;
+}
+
+/* Put it into the outbox of its console; takes the body. */
+static void post(const push *e)
+{
+    outbox *o = find_outbox(e->user);
+    if (!o && (o = calloc(1, sizeof(*o)))) {
+        snprintf(o->user, sizeof(o->user), "%s", e->user);
+        outbox **last = &state.outboxes;
+        while (*last) last = &(*last)->next;
+        *last = o;
+    }
+    if (o && o->count == OUTBOX_MAX) lag(o);
+    bool late = is_news(e) && human(state.party, e->user) && state.remotes[remote_slot(e->user)].lagging;
+    if (!o || late || o->count == OUTBOX_MAX) cJSON_Delete(e->body);
+    else o->pushes[o->count++] = *e;
+}
+
+static void *send_outbox(void *arg)
+{
+    outbox *o = arg;
     pthread_mutex_lock(&mu);
-    ready->ready = true;
+    while (o->count) {
+        push e = o->pushes[0];
+        memmove(o->pushes, o->pushes + 1, --o->count * sizeof(e));
+        bool skip = obsolete(&e);
+        pthread_mutex_unlock(&mu);
+        bool reached = skip || deliver(&e);
+        cJSON_Delete(e.body);
+        pthread_mutex_lock(&mu);
+        if (!reached) lag(o);
+    }
+    outbox **at = &state.outboxes;
+    while (*at != o) at = &(*at)->next;
+    *at = o->next;
+    pthread_mutex_unlock(&mu);
+    free(o);
+    return NULL;
+}
+
+/* Called with mu; returns with mu. The unit test has no threads and sends here. */
+static void start_senders(void)
+{
+    for (;;) {
+        outbox *o = state.outboxes;
+        while (o && o->sending) o = o->next;
+        if (!o) return;
+        o->sending = true;
+        pthread_mutex_unlock(&mu);
+#ifdef MCD_PARTY_TEST
+        send_outbox(o);
+#else
+        pthread_t sender;
+        if (mcd_thread(&sender, send_outbox, o)) send_outbox(o);
+        else pthread_detach(sender);
+#endif
+        pthread_mutex_lock(&mu);
+    }
+}
+
+/* Called with mu; returns with mu after the signal or a short time. */
+static void wait_tick(pthread_cond_t *signal)
+{
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_nsec += TICK_MS * 1000000L;
+    if (until.tv_nsec >= 1000000000L) { ++until.tv_sec; until.tv_nsec -= 1000000000L; }
+    pthread_cond_timedwait(signal, &mu, &until);
+}
+
+/* Our game may not travel before every guest has handed over its heroes. All are asked at
+ * the same time; who does not answer in time cannot take part. */
+static void await_grants(uint64_t start)
+{
+    int64_t limit = ms_now(CLOCK_MONOTONIC) + GRANTS_MS;
+    start_senders();
+    while (state.starting && state.generation == start) {
+        const cJSON *m = next_remote(NULL);
+        while (m && grants_current_locked(mcd_js(m, "userId"), state.game_id)) m = next_remote(m);
+        if (!m) return;
+        if (ms_now(CLOCK_MONOTONIC) < limit) { wait_tick(&granted); continue; }
+        char user[MCD_ID_CAP];
+        snprintf(user, sizeof(user), "%s", mcd_js(m, "userId"));
+        batch *failed = reserve();
+        if (!failed) return;
+        if (!drop_guest(failed, user)) start_failed(failed);
+        failed->ready = true;
+    }
+}
+
+/* Deliver the batches in their order, up to the first that still waits for its HTTP answer.
+ * Our game gets its events here; those for other consoles go into their outboxes. mu is not
+ * held during websocket callbacks or LAN I/O. */
+static void drain(void)
+{
+    pthread_mutex_lock(&mu);
     if (state.draining) { pthread_mutex_unlock(&mu); return; }
     state.draining = true;
-    while (state.head && state.head->ready) {
+    while (state.head && (state.head->ready || (state.head->until && ms_now(CLOCK_MONOTONIC) >= state.head->until))) {
         batch *b = state.head;
         state.head = b->next;
         if (!state.head) state.tail = NULL;
-        pthread_mutex_unlock(&mu);
+        --state.queued;
         for (size_t i = 0; i < b->count; ++i) {
-            pthread_mutex_lock(&mu);
-            bool obsolete = b->arm_start && (!state.starting || state.generation != b->arm_start);
-            const push *event = &b->pushes[i];
-            if (event->epoch != state.epoch) obsolete = true;
-            if (get(get(event->body, "party"), "gameSession") &&
-                !eq(event->game_id, state.game_id)) obsolete = true;
-            const cJSON *event_party = get(event->body, "party");
-            if ((event->to & LOCAL) && event_party && !eq(event->event, "SelfKicked") &&
-                !eq(mcd_js(event_party, "id"), pid())) obsolete = true;
-            if (eq(event->topic, "GameServer") && eq(event->event, "ServerRequested") &&
-                event->generation != state.generation) obsolete = true;
-            if (!b->arm_start && eq(event->topic, "Party") && eq(event->event, "ServerReady") &&
-                (!has_session() || !eq(mcd_js(get(event->body, "party"), "id"), pid()))) obsolete = true;
+            const push *e = &b->pushes[i];
+            bool start = b->arm_start != 0, travel = eq(e->event, "ServerReady");
+            if (start && travel) await_grants(b->arm_start);
+            bool skip = obsolete(e) || (start ? !state.starting || state.generation != b->arm_start : travel && !has_session());
+            if (e->to == REMOTE && !skip) { post(e); continue; }
             pthread_mutex_unlock(&mu);
-            if (!obsolete) deliver(&b->pushes[i]);
-            cJSON_Delete(b->pushes[i].body);
+            if (!skip) local_event(e);
+            cJSON_Delete(e->body);
+            pthread_mutex_lock(&mu);
         }
-        pthread_mutex_lock(&mu);
         int64_t now = ms_now(CLOCK_MONOTONIC);
         if (b->arm_start && state.starting && state.generation == b->arm_start)
             state.start_until = now + START_MS;
@@ -1294,10 +1568,24 @@ static void release(void *arg)
             state.probe_at = now;
         }
         pthread_cond_signal(&wake);
-        free(b);
+        if (b->ready) free(b);
+        else b->done = true;
     }
     state.draining = false;
+    start_senders();
     pthread_mutex_unlock(&mu);
+}
+
+/* Batches are reserved in the order of the changes; HTTP callbacks release only their own. */
+static void release(void *arg)
+{
+    batch *b = arg;
+    bridge_cleanup();
+    pthread_mutex_lock(&mu);
+    if (b->done) free(b);
+    else b->ready = true;
+    pthread_mutex_unlock(&mu);
+    drain();
 }
 
 static void ack(mcd_response *res, batch *b, cJSON *body)
@@ -1349,6 +1637,16 @@ static void cancel_match(batch *b, const char *event)
     state.match_until = 0;
 }
 
+static cJSON *start_error(void)
+{
+    cJSON *o = one_string("error", "INTERNAL");
+    cJSON *details = cJSON_AddObjectToObject(o, "details");
+    cJSON_AddStringToObject(details, "errorCategory", "INTERNAL");
+    cJSON_AddStringToObject(details, "errorCode", "COULD_NOT_START_GAME_SERVER");
+    cJSON_AddStringToObject(o, "errorMessage", "The LAN listen server did not become ready");
+    return o;
+}
+
 /* The found game is over: the party is no longer open to strangers. */
 static void end_public(void)
 {
@@ -1391,10 +1689,11 @@ static void match_found(void)
     set(state.party, "type", cJSON_CreateString("PUBLIC"));
 }
 
-static bool barred(const char *user)
+/* Its entry in the list of kicked consoles, or NULL. */
+static char *barred(const char *user)
 {
-    for (size_t i = 0; i < sizeof(state.barred) / sizeof(*state.barred); ++i) if (eq(state.barred[i], user)) return true;
-    return false;
+    for (size_t i = 0; i < sizeof(state.barred) / sizeof(*state.barred); ++i) if (eq(state.barred[i], user)) return state.barred[i];
+    return NULL;
 }
 
 static bool start_party(batch *b, int baseline)
@@ -1446,24 +1745,13 @@ static void start_failed(batch *b)
     state.start_until = 0;
     state.start_match[0] = 0;
     state.matched[0] = 0;
-    cJSON *o = one_string("error", "INTERNAL");
-    cJSON *details = cJSON_AddObjectToObject(o, "details");
-    cJSON_AddStringToObject(details, "errorCategory", "INTERNAL");
-    cJSON_AddStringToObject(details, "errorCode", "COULD_NOT_START_GAME_SERVER");
-    cJSON_AddStringToObject(o, "errorMessage", "The LAN listen server did not become ready");
-    queue(b, recipients(), "Error", "Error", o);
+    queue(b, recipients(), "Error", "Error", start_error());
 }
 
 static const char *member_owner(const cJSON *party, const cJSON *member)
 {
     return get(member, "hostId") ? mcd_js(find_member(party, mcd_js(member, "hostId"), false), "userId") :
                                  mcd_js(member, "userId");
-}
-
-static void release_binding(size_t i)
-{
-    mcd_peer_release(state.bindings[i].user, state.bindings[i].character, state.bindings[i].session);
-    memset(&state.bindings[i], 0, sizeof(state.bindings[i]));
 }
 
 static void retire_character(const char *owner, const char *character)
@@ -1478,7 +1766,10 @@ static void retire_character(const char *owner, const char *character)
  * private grant, imported atomically before native travel, registers a hero. */
 static bool remote_character_valid(const char *owner, const cJSON *data)
 {
-    return mcd_pair_by_id(owner) && (!data || character_valid(data));
+    char *text = data ? cJSON_PrintUnformatted(data) : NULL;
+    bool fits = !data || (text && strlen(text) <= HERO_MAX);
+    free(text);
+    return mcd_pair_by_id(owner) && fits;
 }
 
 static bool character_used(const cJSON *p, const cJSON *except, const cJSON *data)
@@ -1494,18 +1785,16 @@ static bool character_used(const cJSON *p, const cJSON *except, const cJSON *dat
 static bool update_character(cJSON *member, const cJSON *data, bool remote, bool *changed)
 {
     cJSON *old = get(member, "characterData");
+    cJSON *next = data ? rebuild(&hero_item, data) : NULL; /* the data of a command may have more fields */
     *changed = false;
-    if ((!old && !data) || (old && data && cJSON_Compare(old, data, true))) return true;
-    if (character_used(state.party, member, data)) return false;
-    if (remote) {
-        const char *owner = member_owner(state.party, member);
-        if (!remote_character_valid(owner, data)) return false;
-        if (old && (!data || strcasecmp(mcd_js(data, "characterId"), mcd_js(old, "characterId"))))
-            retire_character(owner, mcd_js(old, "characterId"));
-    }
-    if (data) set(member, "characterData", copy(data));
+    if (data && !next) return false;
+    if ((!old && !next) || (old && next && cJSON_Compare(old, next, true))) { cJSON_Delete(next); return true; }
+    const char *owner = member_owner(state.party, member);
+    if (character_used(state.party, member, next) || (remote && !remote_character_valid(owner, next))) { cJSON_Delete(next); return false; }
+    if (remote && old && (!next || strcasecmp(mcd_js(next, "characterId"), mcd_js(old, "characterId"))))
+        retire_character(owner, mcd_js(old, "characterId"));
+    if (next) set(member, "characterData", next);
     else {
-        if (remote) retire_character(member_owner(state.party, member), mcd_js(old, "characterId"));
         cJSON_DeleteItemFromObjectCaseSensitive(member, "characterData");
     }
     *changed = true;
@@ -1669,7 +1958,7 @@ static bool apply(const char *actor, const char *action, const char *target, con
         return true;
     }
     if (eq(action, "character")) {
-        if (data && !character_valid(data)) return fail(res, 400, "CHARACTER_NOT_FOUND", "Invalid character data");
+        if (data && (!get(data, "characterId") || !get(data, "loadout"))) return fail(res, 400, "CHARACTER_NOT_FOUND", "Invalid character data");
         const cJSON *old = get(member, "characterData");
         bool same_hero = data && old && eq(mcd_js(data, "characterId"), mcd_js(old, "characterId"));
         if ((has_session() || state.starting) && !same_hero)
@@ -1756,8 +2045,7 @@ static bool apply(const char *actor, const char *action, const char *target, con
             const cJSON *slot = get(g, "platformUserId"), *data_item = get(g, "characterData");
             const char *user = mcd_js(g, "userId");
             if (!eq(mcd_js(g, "hostId"), host) || !int_value(slot, 0, INT32_MAX) ||
-                !bounded(mcd_js(g, "name"), 64) || (*user && !ident(user)) ||
-                (data_item && !character_valid(data_item))) { error = "INVALID_MEMBER_TYPE"; break; }
+                !bounded(mcd_js(g, "name"), 64) || (*user && !ident(user))) { error = "INVALID_MEMBER_TYPE"; break; }
             cJSON *m;
             bool exists = false;
             cJSON_ArrayForEach(m, members(state.party)) {
@@ -1773,7 +2061,7 @@ static bool apply(const char *actor, const char *action, const char *target, con
             }
             if (error) break;
             if (exists) continue;
-            if (*user && (find_member(state.party, user, true) || eq(user, mcd_self.id))) {
+            if (*user && id_taken(state.party, NULL, user)) {
                 error = "ALREADY_MEMBER"; break;
             }
             cJSON_ArrayForEach(m, fresh) {
@@ -1875,8 +2163,7 @@ static bool apply(const char *actor, const char *action, const char *target, con
         if (human_kick) {
             state.matched[0] = 0;
             change_code();
-            const mcd_pair *pair = mcd_pair_by_id(victim_console);
-            if (pair && pair->stranger)
+            if (!barred(victim_console))
                 strcpy(state.barred[state.barred_next++ % (sizeof(state.barred) / sizeof(*state.barred))], victim_console);
         }
         cancel_match(b, "MatchMakingPartyChangeCanceled");
@@ -2053,14 +2340,14 @@ static bool together(void)
     return !state.meeting && !state.meet_until && !state.apart;
 }
 
-static void upstream_error(mcd_response *res, mcd_response *upstream)
+static void upstream_error(mcd_response *res, const mcd_response *upstream)
 {
     if (upstream->status >= 400 && upstream->status <= 599) {
-        mcd_empty(res, upstream->status);
-        res->body = upstream->body;
-        res->body_len = upstream->body_len;
-        upstream->body = NULL;
-        if (res->body_len) snprintf(res->content_type, sizeof(res->content_type), "application/json");
+        cJSON *answer = response_json(upstream);
+        const char *code = mcd_js(get(answer, "details"), "errorCode");
+        if (*code) mcd_error(res, upstream->status, code, mcd_js(answer, "errorMessage"));
+        else mcd_empty(res, upstream->status);
+        cJSON_Delete(answer);
     } else fail(res, 502, "INTERNAL", "The paired console did not answer the party request");
 }
 
@@ -2079,6 +2366,27 @@ static bool same_code(const char *a, const char *b)
     }
 }
 
+/* More commands than a player can cause: each one would be news for every game. */
+static bool hurries(const char *user)
+{
+    size_t slot = remote_slot(user);
+    int64_t now = ms_now(CLOCK_MONOTONIC);
+    if (now - state.remotes[slot].hurry_at >= HURRY_MS) {
+        state.remotes[slot].hurry_at = now;
+        state.remotes[slot].commands = 0;
+    }
+    return ++state.remotes[slot].commands > HURRY_MAX;
+}
+
+/* Who makes room for a joining console: its own members from before a restart, and a couch
+ * guest of another console that only claims to have its id. */
+static bool gives_way(const cJSON *m, const char *actor)
+{
+    const char *host = mcd_js(m, "hostId"), *before = mcd_js(human(state.party, actor), "id");
+    return (*before && (eq(mcd_js(m, "id"), before) || eq(host, before))) ||
+        (*host && !strcasecmp(mcd_js(m, "userId"), actor) && !eq(member_owner(state.party, m), mcd_self.id));
+}
+
 static bool peer_join(const cJSON *payload, mcd_response *res)
 {
     const char *actor = mcd_js(payload, "userId");
@@ -2088,6 +2396,7 @@ static bool peer_join(const cJSON *payload, mcd_response *res)
         return fail(res, 409, "INVALID_STATE", "This console is changing parties");
     if (!authoritative() || !state.party)
         return fail(res, 404, "PARTY_NOT_FOUND", "This console is not hosting that party");
+    if (hurries(actor)) return fail(res, 503, "INVALID_STATE", "Too many requests");
     bool bycode = get(payload, "code") != NULL;
     if (!(bycode ? same_code(mcd_js(payload, "code"), mcd_js(state.party, "code")) :
                     eq(mcd_js(payload, "partyId"), pid()))) {
@@ -2096,13 +2405,14 @@ static bool peer_join(const cJSON *payload, mcd_response *res)
     }
     if (eq(mcd_js(state.party, "type"), "LOCKED"))
         return fail(res, 403, "PARTY_LOCKED", "The party is locked");
-    const mcd_pair *caller = mcd_pair_by_id(actor);
-    if (caller && caller->stranger && (!matching || barred(actor)))
+    /* Who was kicked needs the new code. */
+    char *bar = barred(actor);
+    if (stranger(actor) ? !matching || bar : bar && !bycode)
         return fail(res, 403, "NOT_ALLOWED_TO_JOIN", "This console may only join public games");
     if (matching && !state.match[0] && !eq(mcd_js(state.party, "type"), "PUBLIC"))
         return fail(res, 409, "NOT_ALLOWED_TO_JOIN", "The LAN party is not matchmaking");
     if (state.starting) return fail(res, 409, "WRONG_STATUS_IN_PARTY", "The listen server is still starting");
-    if (!cJSON_IsArray(incoming) || cJSON_GetArraySize(incoming) < 1)
+    if (cJSON_GetArraySize(incoming) < 1)
         return fail(res, 400, "INVALID_MEMBER_TYPE", "Missing console party members");
 
     cJSON *candidate = copy(state.party);
@@ -2133,18 +2443,14 @@ static bool peer_join(const cJSON *payload, mcd_response *res)
         if (!equal) return fail(res, 409, "ALREADY_MEMBER", "Retry does not match the admitted console");
         return peer_answer(res, NULL, wrap_party(state.party, NULL), actor);
     }
-    if (prior) {
-        /* A restarted authenticated console has new controller/member IDs.
-         * Replace its complete old root atomically, without occupying two seats. */
-        const char *old_id = mcd_js(prior, "id");
-        cJSON *next_member;
-        int position = 1;
-        for (m = members(candidate)->child; m; m = next_member) {
-            next_member = m->next;
-            if (eq(mcd_js(m, "id"), old_id) || eq(mcd_js(m, "hostId"), old_id))
-                cJSON_Delete(cJSON_DetachItemViaPointer(members(candidate), m));
-            else cJSON_SetNumberValue(get(m, "position"), position++);
-        }
+    /* A restarted authenticated console has new controller/member IDs.
+     * Replace its complete old root atomically, without occupying two seats. */
+    cJSON *next_member;
+    int position = 1;
+    for (m = members(candidate)->child; m; m = next_member) {
+        next_member = m->next;
+        if (gives_way(m, actor)) cJSON_Delete(cJSON_DetachItemViaPointer(members(candidate), m));
+        else cJSON_SetNumberValue(get(m, "position"), position++);
     }
     if (count_members(candidate) + cJSON_GetArraySize(incoming) > MCD_PEERS_MAX) {
         cJSON_Delete(candidate);
@@ -2179,37 +2485,41 @@ static bool peer_join(const cJSON *payload, mcd_response *res)
             cJSON_Delete(candidate);
             return fail(res, 403, "NOT_CHARACTER_OWNER", "Invalid remote hero metadata");
         }
-    batch *b = begin(res);
-    if (!b) { cJSON_Delete(candidate); return true; }
-    if (prior) {
-        cJSON_ArrayForEach(m, members(state.party))
-            if (m == prior || eq(mcd_js(m, "hostId"), mcd_js(prior, "id")))
-                retire_character(actor, mcd_js(get(m, "characterData"), "characterId"));
-    }
+    if (bar) bar[0] = 0;
+    cJSON_ArrayForEach(m, members(state.party))
+        if (gives_way(m, actor)) retire_character(member_owner(state.party, m), mcd_js(get(m, "characterData"), "characterId"));
     cJSON_Delete(state.party);
     state.party = candidate;
     state.initial_visibility_pending = false;
     if (prior) revoke(actor);
     snprintf(state.peer, sizeof(state.peer), "%s", actor);
     state.remotes[remote_slot(actor)].until = 0;
-    state.remotes[remote_slot(actor)].absent = state.meeting = state.apart = false;
+    state.remotes[remote_slot(actor)].absent = state.remotes[remote_slot(actor)].lagging = state.meeting = state.apart = false;
     advance();
     if (matching && !has_session()) snprintf(state.matched, sizeof(state.matched), "%s", actor);
-    if (matching && state.match[0]) {
-        match_found();
+    bool found = matching && state.match[0];
+    if (found) match_found();
+    /* In a running mission this asks the caller for its heroes. Our own game and the others
+     * do not wait for that: the news is made and reserved after it. */
+    peer_answer(res, NULL, wrap_party(state.party, NULL), actor);
+    batch *b = reserve();
+    if (!b) return true;
+    res->after_send = release;
+    res->after_arg = b;
+    if (res->status >= 400) {
+        if (state.party && find_member(state.party, mcd_js(root, "id"), false)) {
+            /* The caller was told it did not get in, so it must not stay listed here. */
+            remove_member(mcd_js(root, "id"), true);
+            state.matched[0] = 0;
+            advance();
+            party_push(b, recipients(), "PlayerLeave", NULL);
+        }
+    } else if (found) {
         queue(b, LOCAL, "Matchmaking", "MatchMakingPartyCreated", wrap_party(state.party, NULL));
         queue_except(b, recipients() & REMOTE, actor, "Party", "PlayerJoined", wrap_party(state.party, NULL));
     } else {
         cancel_match(b, "MatchMakingPartyChangeCanceled");
         queue_except(b, recipients(), actor, "Party", "PlayerJoined", wrap_party(state.party, NULL));
-    }
-    peer_answer(res, b, wrap_party(state.party, NULL), actor);
-    if (res->status >= 400 && state.party && find_member(state.party, mcd_js(root, "id"), false)) {
-        /* The caller was told it did not get in, so it must not stay listed here. */
-        remove_member(mcd_js(root, "id"), true);
-        state.matched[0] = 0;
-        advance();
-        party_push(b, recipients(), "PlayerLeave", NULL);
     }
     return true;
 }
@@ -2446,6 +2756,9 @@ static bool peer_event(const cJSON *payload, mcd_response *res)
         if (!eq(mcd_js(get(body, "details"), "errorCode"), "COULD_NOT_START_GAME_SERVER"))
             return fail(res, 400, "INVALID_STATE", "Unsupported peer error");
         bridge_invalidate_locked();
+        batch *b = begin(res);
+        if (b) queue(b, LOCAL, topic, event, start_error());
+        return true;
     } else if (eq(topic, "Party")) {
         const char *allowed[] = {"PlayerJoined", "PlayerConnected", "TypeUpdated", "OwnerUpdated", "MemberUpdated",
                                  "PlayerLeave", "PlayerKicked", "SelfKicked", "GuestAdded", "GuestLeave", "ServerReady"};
@@ -2470,21 +2783,21 @@ static bool peer_event(const cJSON *payload, mcd_response *res)
             const char *mine = mcd_js(human(state.party, mcd_self.id), "id");
             bool contains = false;
             cJSON *id;
-            cJSON_ArrayForEach(id, ids) if (cJSON_IsString(id) && eq(id->valuestring, mine)) contains = true;
+            cJSON_ArrayForEach(id, ids) if (eq(id->valuestring, mine)) contains = true;
             if (!contains) return fail(res, 403, "NOT_MEMBER", "Kick does not identify this console");
         }
         if (!party_valid(p, sender, !kicked) || !same_local(p, kicked))
             return fail(res, 403, "NOT_CHARACTER_OWNER", "Peer cannot replace local character ownership");
-        if (get(body, "gameBridge") || get(body, "psk"))
-            return fail(res, 400, "INVALID_STATE", "Gameplay credentials must remain outside the party event body");
         if (!kicked && get(p, "gameSession") && !bridge_client_locked(get(payload, "gameBridge")))
             return fail(res, 503, "COULD_NOT_START_GAME_SERVER", "Authenticated gameplay bridge could not connect");
         /* The host left our mission. Our game stays there until the host's final save of our
          * hero arrived: going to camp earlier would load the hero without it. */
         bool stranded = has_session() && ((handoff && eq(event, "PlayerLeave")) || moved || (kicked && !human(p, sender)));
         char old_party[MCD_ID_CAP];
+        bool had_session = has_session();
         snprintf(old_party, sizeof(old_party), "%s", pid());
         if (!adopt(p, sender, kicked)) return fail(res, 403, "NOT_CHARACTER_OWNER", "Peer cannot replace local character ownership");
+        if (!had_session && has_session()) event = "ServerReady"; /* that news was lost, and our game travels only for it */
         if (eq(event, "ServerReady")) state.start_match[0] = 0;
         if (handoff) {
             state.coordinator[0] = 0;
@@ -2514,27 +2827,27 @@ static bool peer_event(const cJSON *payload, mcd_response *res)
                 return true;
             }
         }
-        cJSON *local_body = copy(body);
+        cJSON *local_body = wrap_party(p, get(body, "updatePartyMemberIds"));
         if (kicked) cJSON_DeleteItemFromObjectCaseSensitive(get(local_body, "party"), "gameSession");
         queue(b, LOCAL, topic, event, local_body);
         if (kicked && state.party) party_push(b, LOCAL, "PartyCreated", NULL);
         return true;
-    } else return fail(res, 400, "INVALID_STATE", "Unsupported peer event");
-    batch *b = begin(res);
-    if (b) queue(b, LOCAL, topic, event, copy(body));
-    return true;
+    }
+    return fail(res, 400, "INVALID_STATE", "Unsupported peer event");
 }
 
 static bool peer_route(const mcd_request *req, mcd_response *res, const cJSON *body, int port)
 {
     if (!eq(req->method, "POST")) return fail(res, 405, "INVALID_STATE", "Peer party endpoints require POST");
+    if (!body) return fail(res, 400, "INVALID_STATE", "Malformed party request");
     if (!peer_valid(req, body)) return fail(res, 403, "NOT_MEMBER", "Party actor must match the authenticated paired console");
+    if (state.queued >= QUEUE_MAX && !eq(req->path, PEER_ROOT "ping") && !eq(req->path, PEER_ROOT "grants"))
+        return fail(res, 503, "INVALID_STATE", "Too much party news is waiting");
     if (eq(req->path, PEER_ROOT "join")) return peer_join(body, res);
     if (eq(req->path, PEER_ROOT "event")) {
         bool handled = peer_event(body, res);
-        if (res->status >= 400)
-            mcd_log("party", "peer event rejected status=%d body=%.120s", res->status,
-                    res->body ? (const char *)res->body : "");
+        char text[121];
+        if (res->status >= 400) mcd_log("party", "peer event rejected status=%d body=%s", res->status, printable(res, text));
         return handled;
     }
     if (eq(req->path, PEER_ROOT "bridge-reconnect")) {
@@ -2608,6 +2921,7 @@ static bool peer_route(const mcd_request *req, mcd_response *res, const cJSON *b
                 cJSON_Delete(o);
                 return fail(res, 503, "COULD_NOT_START_GAME_SERVER", "Authenticated gameplay bridge is not ready");
             }
+            state.remotes[remote_slot(req->peer_id)].lagging = false;
         }
         ack(res, NULL, o);
         return true;
@@ -2620,6 +2934,7 @@ static bool peer_route(const mcd_request *req, mcd_response *res, const cJSON *b
     bool found = false;
     for (size_t i = 0; i < sizeof(allowed) / sizeof(*allowed); ++i) if (eq(action, allowed[i])) found = true;
     if (!found) return fail(res, 400, "INVALID_STATE", "Unsupported peer command");
+    if (hurries(req->peer_id)) return fail(res, 503, "INVALID_STATE", "Too many requests");
     return apply(mcd_js(body, "userId"), action, mcd_js(body, "target"), get(body, "data"),
                  cJSON_IsTrue(get(body, "newParty")), "", port, res);
 }
@@ -2660,6 +2975,11 @@ bool mcd_party_route(const mcd_request *req, mcd_response *res)
     if (!peer && !party && !match && !attach && !session && !regions) return false;
     if (!peer && !req->loopback) return fail(res, 403, "NOT_MEMBER", "Game party endpoints are loopback-only");
     cJSON *body = req->body_len ? mcd_parse_body(req) : NULL;
+    if (peer) {
+        cJSON *raw = body;
+        body = rebuild(&request_item, raw);
+        cJSON_Delete(raw);
+    }
     int port = mcd_host_port(); /* nonblocking probe, never under the party mutex */
     if (!peer && party && eq(req->method, "POST") && strstr(req->path, "/guests") &&
         !normalize_guests(body)) {
@@ -2668,8 +2988,10 @@ bool mcd_party_route(const mcd_request *req, mcd_response *res)
     }
     pthread_mutex_lock(&mu);
     bool handled = true;
-    if (peer) peer_route(req, res, body, port);
-    else if (regions) {
+    if (peer) {
+        peer_route(req, res, body, port);
+        if (res->after_arg) ((batch *)res->after_arg)->until = ms_now(CLOCK_MONOTONIC) + ANSWER_MS;
+    } else if (regions) {
         if (!eq(req->method, "GET")) fail(res, 405, "INVALID_STATE", "Regions requires GET");
         else {
             cJSON *o = cJSON_CreateObject();
@@ -3255,7 +3577,6 @@ static void retry_handoff(void)
     pthread_mutex_lock(&mu);
     int64_t now = ms_now(CLOCK_MONOTONIC);
     batch *b = NULL;
-    push retry = {0};
     if (state.handoff && (state.handoff->epoch != state.epoch || now >= state.handoff_until)) {
         if (state.handoff->epoch == state.epoch &&
             eq(mcd_js(get(state.handoff->body, "party"), "id"), pid())) {
@@ -3267,19 +3588,16 @@ static void retry_handoff(void)
             }
         }
         clear_handoff();
-    } else if (state.handoff && now >= state.handoff_at) {
-        retry = *state.handoff;
+    } else if (state.handoff && now >= state.handoff_at && !find_outbox(state.handoff->user)) {
+        push retry = *state.handoff;
         retry.body = copy(state.handoff->body);
-        retry.to = REMOTE;
         state.handoff_at = now + PROBE_MS;
+        post(&retry);
+        start_senders();
     }
     bool refresh = state.hero_dirty && !state.moving && !state.handoff_target[0];
     pthread_mutex_unlock(&mu);
     if (b) release(b);
-    if (retry.body) {
-        deliver(&retry);
-        cJSON_Delete(retry.body);
-    }
     if (refresh) mcd_party_character_changed();
 }
 
@@ -3330,12 +3648,9 @@ static void *party_worker(void *unused)
         if (b) release(b);
         retry_handoff();
         match_probe();
+        drain();
         pthread_mutex_lock(&mu);
-        struct timespec until;
-        clock_gettime(CLOCK_REALTIME, &until);
-        until.tv_nsec += TICK_MS * 1000000L;
-        if (until.tv_nsec >= 1000000000L) { ++until.tv_sec; until.tv_nsec -= 1000000000L; }
-        pthread_cond_timedwait(&wake, &mu, &until);
+        wait_tick(&wake);
         pthread_mutex_unlock(&mu);
     }
     return NULL;
@@ -3353,12 +3668,12 @@ int mcd_party_init(void)
     if (!ok) return -1;
 #ifndef MCD_PARTY_TEST
     pthread_t worker;
-    if (pthread_create(&worker, NULL, party_worker, NULL) != 0) return -1;
+    if (mcd_thread(&worker, party_worker, NULL) != 0) return -1;
     pthread_detach(worker);
-    if (pthread_create(&worker, NULL, meet_worker, NULL) != 0) return -1;
+    if (mcd_thread(&worker, meet_worker, NULL) != 0) return -1;
     pthread_detach(worker);
     for (uintptr_t i = 0; i < MCD_PEERS_MAX - 1; ++i) {
-        if (pthread_create(&worker, NULL, probe_worker, (void *)i) != 0) return -1;
+        if (mcd_thread(&worker, probe_worker, (void *)i) != 0) return -1;
         pthread_detach(worker);
     }
 #endif

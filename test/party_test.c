@@ -21,7 +21,11 @@ static cJSON *selection, *remote_party_state, *ping_party;
 static bool accept_join, join_session, corrupt_join, cancel_join, simultaneous_join, stale_join_update;
 static bool command_failure, grant_failure, handshake_failure, reconnect_failure, leave_during_handshake;
 static bool invalidate_during_grants, nested_grant_refresh, late_news;
-static bool host_fault;
+static bool host_fault, leave_during_grant, news_during_grants;
+static const char *silent; /* this console does not answer events */
+static unsigned silent_calls;
+static size_t events_at_send; /* what our game knew when the first event left for another console */
+static size_t answer_junk; /* size of an unknown field in the answer to a join */
 static const char *failing; /* this console refuses grants */
 static struct { char user[MCD_ID_CAP], event[32]; int members; } sent[64];
 static size_t sent_count;
@@ -40,6 +44,9 @@ static struct { char owner[MCD_ID_CAP], character[MCD_ID_CAP], session[37]; unsi
 static struct { char host[MCD_ID_CAP], character[MCD_ID_CAP], session[37]; bool retired; unsigned grace; } issued[64];
 static mcd_response route_as(const char *, const char *, const char *, const cJSON *, const char *);
 static void inject_event(const char *, bool);
+static bool saw(const char *);
+static void leave_party(void);
+static cJSON *junk(size_t size) { char *text = calloc(1, size + 1); memset(text, 'j', size); cJSON *o = cJSON_CreateString(text); free(text); return o; }
 
 static void unlocked(void) { assert(pthread_mutex_trylock(&mu) == 0); pthread_mutex_unlock(&mu); }
 static cJSON *hero(const char *id) { cJSON *o = one_string("characterId", id); cJSON_AddArrayToObject(o, "loadout"); return o; }
@@ -92,6 +99,7 @@ static cJSON *grant(const char *character, const char *session)
 cJSON *mcd_character_grant_issue(const char *host, const char *character, const char *session)
 {
     unlocked(); if (grant_failure || !mcd_pair_by_id(host)) return NULL;
+    if (leave_during_grant) { leave_during_grant = false; leave_party(); }
     for (size_t i = 0; i < 64; ++i) if (!issued[i].host[0] ||
         (eq(issued[i].host, host) && eq(issued[i].character, character) && eq(issued[i].session, session))) {
         snprintf(issued[i].host, MCD_ID_CAP, "%s", host); snprintf(issued[i].character, MCD_ID_CAP, "%s", character);
@@ -204,13 +212,14 @@ int mcd_game_client_open(const cJSON *d, const char *url)
         late_news = false;
         pthread_mutex_lock(&mu); cJSON *p = copy(state.party); assert(!get(p, "gameSession") && adopt(p, "peer-user", false)); pthread_mutex_unlock(&mu); cJSON_Delete(p);
     }
-    if (leave_during_handshake) {
-        leave_during_handshake = false;
-        char path[160]; snprintf(path, sizeof(path), PARTY_ROOT "%s/partymembers", pid());
-        mcd_response left = route_as("DELETE", path, "postPartyStatus=NEW_PARTY", NULL, "");
-        assert(left.status == 200); finish_internal(&left);
-    }
+    if (leave_during_handshake) { leave_during_handshake = false; leave_party(); }
     return result;
+}
+static void leave_party(void)
+{
+    char path[160]; snprintf(path, sizeof(path), PARTY_ROOT "%s/partymembers", pid());
+    mcd_response left = route_as("DELETE", path, "postPartyStatus=NEW_PARTY", NULL, "");
+    assert(left.status == 200); finish_internal(&left);
 }
 int mcd_game_client_health(const char *session, const char *identity, uint64_t *generation)
 {
@@ -288,6 +297,7 @@ int mcd_http_peer(const char *url, const char *method, const char *path, const v
         cJSON *p = party_remote(get(q, "partyMembers")); if (corrupt_join) set(human(p, mcd_self.id), "characterData", hero("unrequested"));
         if (join_session) set(p, "gameSession", game_session("10.0.0.39", 7788));
         cJSON_Delete(remote_party_state); remote_party_state = copy(p);
+        if (answer_junk) cJSON_AddItemToObject(p, "junk", junk(answer_junk));
         cJSON *reply = wrap_party(p, NULL);
         if (join_session) { private_owner_request(p, remote_session); set(reply, "gameBridge", remote_descriptor(remote_session)); }
         mcd_json(res, 200, reply); cJSON_Delete(p);
@@ -300,6 +310,8 @@ int mcd_http_peer(const char *url, const char *method, const char *path, const v
         mcd_empty(res, 200);
     } else if (eq(path, PEER_ROOT "event")) {
         credentials_absent(get(q, "body"));
+        if (events_at_send == SIZE_MAX) events_at_send = event_count;
+        if (silent && eq(silent, to)) { ++silent_calls; cJSON_Delete(q); return -1; }
         assert(sent_count < 64); snprintf(sent[sent_count].user, MCD_ID_CAP, "%s", to); snprintf(sent[sent_count].event, 32, "%s", mcd_js(q, "event"));
         sent[sent_count++].members = count_members(get(get(q, "body"), "party"));
         if (eq(mcd_js(q, "event"), "ServerRequested")) {
@@ -318,6 +330,11 @@ int mcd_http_peer(const char *url, const char *method, const char *path, const v
         ++grant_requests; if (grant_failure) mcd_empty(res, 503);
         else {
             cJSON *reply = cJSON_CreateObject(); set(reply, "characterGrants", grants_for(get(q, "grantParty"), to, mcd_js(q, "sessionId")));
+            if (news_during_grants) {
+                news_during_grants = false;
+                pthread_mutex_lock(&mu); batch *b = reserve(); party_push(b, LOCAL, "TypeUpdated", NULL); pthread_mutex_unlock(&mu); release(b);
+                assert(saw("TypeUpdated"));
+            }
             if (invalidate_during_grants) {
                 invalidate_during_grants = false;
                 pthread_mutex_lock(&mu); batch *b = reserve(); clear_session(b); pthread_mutex_unlock(&mu); release(b);
@@ -361,7 +378,7 @@ int mcd_http_peer(const char *url, const char *method, const char *path, const v
 static void clear_events(void) { for (size_t i = 0; i < event_count; ++i) cJSON_Delete(events[i].body); event_count = 0; }
 static void reset(void)
 {
-    assert(!state.head && !state.draining);
+    assert(!state.head && !state.queued && !state.draining && !state.outboxes);
     cJSON_Delete(state.party); cJSON_Delete(state.pending_character); cJSON_Delete(state.pending_guests); clear_handoff();
     memset(&state, 0, sizeof(state)); memset(&mcd_cfg, 0, sizeof(mcd_cfg)); memset(&mcd_self, 0, sizeof(mcd_self));
     memset(mappings, 0, sizeof(mappings)); memset(issued, 0, sizeof(issued)); clear_events();
@@ -374,6 +391,7 @@ static void reset(void)
     strcpy(mcd_cfg.peers[1].id, "third-user"); strcpy(mcd_cfg.peers[1].url, "https://10.0.0.40:8092"); memset(mcd_cfg.peers[1].key, 'b', 64);
     accept_join = join_session = corrupt_join = cancel_join = simultaneous_join = stale_join_update = false;
     command_failure = grant_failure = handshake_failure = reconnect_failure = leave_during_handshake = false;
+    leave_during_grant = news_during_grants = false; silent = NULL; silent_calls = 0; answer_junk = 0; events_at_send = SIZE_MAX;
     taken_code[0] = taken_owner[0] = 0; failing = NULL; host_fault = false; sent_count = 0; invalidate_during_grants = nested_grant_refresh = false; replacements = 0;
     peer_online = true; bridge_healthy = false; event_status = command_status = 200; leave_injection = 0;
     native_port = remote_ready = remote_kicked = rollback_count = simultaneous_status = grant_requests = reconnect_requests = 0;
@@ -437,9 +455,7 @@ static void test_principals_and_capacity(void)
     reset(); cJSON *q = join_request(0);
     mcd_response r = route_as("POST", PEER_ROOT "join", NULL, q, "third-user"); assert(r.status == 403); finish_internal(&r);
     r = route_as("POST", PEER_ROOT "join", NULL, q, ""); assert(r.status == 403); finish_internal(&r);
-    cJSON_AddStringToObject(q, "capability", mcd_self.token); r = route_as("POST", PEER_ROOT "join", NULL, q, "peer-user"); assert(r.status == 403); finish_internal(&r);
-    cJSON_DeleteItemFromObjectCaseSensitive(q, "capability"); cJSON_AddStringToObject(q, "callbackUrl", mcd_cfg.peers[0].url);
-    r = route_as("POST", PEER_ROOT "join", NULL, q, "peer-user"); assert(r.status == 403); finish_internal(&r); cJSON_Delete(q);
+    cJSON_Delete(q);
     admit(2); assert(count_members(state.party) == 4);
     q = join_request(2); /* returning console replaces its old root, not two extra seats */
     char previous[MCD_ID_CAP]; snprintf(previous, sizeof(previous), "%s", mcd_js(human(state.party, "peer-user"), "id"));
@@ -934,6 +950,8 @@ static void test_strangers(void)
     /* Kicked means out: a new code, which it is not told, and no way back. */
     snprintf(code, sizeof(code), "%s", mcd_js(state.party, "code")); r = command(mcd_self.id, "kick", member_id("peer-user"), NULL); assert(r.status == 200); finish_internal(&r);
     assert(!eq(code, mcd_js(state.party, "code")) && may_match("peer-user") == 404); r = knock("peer-user", true); assert(r.status == 403); finish_internal(&r);
+    /* Not even with the new code. */
+    cJSON *q = join_request(0); cJSON_AddBoolToObject(q, "matchmaking", true); r = route_as("POST", PEER_ROOT "join", NULL, q, "peer-user"); assert(r.status == 403); finish_internal(&r); cJSON_Delete(q);
     /* After the game the party is the player's own again, with another code. */
     snprintf(code, sizeof(code), "%s", mcd_js(state.party, "code")); for (int i = 0; i < 3; ++i) tick(1, 0);
     assert(!has_session() && eq(mcd_js(state.party, "type"), "PRIVATE") && !eq(code, mcd_js(state.party, "code")));
@@ -988,8 +1006,136 @@ static void test_group_carries_on(void)
     int players; const char *doing; bool open;
     reset(); join_guest(true); assert(!mcd_party_status(&players, &doing, &open)); host_leaves(); tick(state.return_at, 0); tick(ms_now(CLOCK_MONOTONIC) + 200000, 0); assert(!state.starting);
 }
+static void nest(cJSON *o, int depth) { for (; depth; --depth) o = cJSON_AddObjectToObject(o, "a"); }
+static size_t party_size(void) { char *text = cJSON_PrintUnformatted(state.party); size_t n = strlen(text); free(text); return n; }
+static mcd_response send_event(const char *topic, const char *event, cJSON *body)
+{
+    cJSON *q = peer_envelope(); cJSON_AddStringToObject(q, "topic", topic); cJSON_AddStringToObject(q, "event", event); cJSON_AddItemToObject(q, "body", body);
+    if (get(get(body, "party"), "gameSession")) set(q, "gameBridge", remote_descriptor(remote_session));
+    mcd_response r = route_as("POST", PEER_ROOT "event", NULL, q, "peer-user"); cJSON_Delete(q); return r;
+}
+static void test_peer_json_is_rebuilt(void)
+{
+    /* A hero with a deep unknown object, twice: comparing two of them would never end. */
+    reset(); admit(0); mcd_response r;
+    for (int i = 0; i < 2; ++i) {
+        cJSON *q = peer_envelope(), *h = hero("hero-peer"); nest(cJSON_AddObjectToObject(h, "z"), 60); cJSON_AddBoolToObject(h, "connected", true);
+        cJSON_AddStringToObject(q, "partyId", pid()); cJSON_AddStringToObject(q, "action", "character"); set(q, "data", h);
+        r = route_as("POST", PEER_ROOT "command", NULL, q, "peer-user"); assert(r.status == 200); finish_internal(&r); cJSON_Delete(q);
+        assert(cJSON_GetArraySize(get(human(state.party, "peer-user"), "characterData")) == 2);
+    }
+    /* A known field of the wrong type: the games could not read the party any more. */
+    reset(); cJSON *q = join_request(0), *root = get(q, "partyMembers")->child; set(root, "profileId", cJSON_CreateNumber(7));
+    r = route_as("POST", PEER_ROOT "join", NULL, q, "peer-user"); assert(r.status == 400 && count_members(state.party) == 1); finish_internal(&r); cJSON_Delete(q);
+    /* A megabyte of unknown fields, also below the known ones, goes nowhere. */
+    q = join_request(0); root = get(q, "partyMembers")->child; set(root, "x", junk(1 << 20)); set(get(root, "profileNames"), "x", junk(1 << 20)); cJSON_AddStringToObject(root, "ProfileId", "other");
+    r = route_as("POST", PEER_ROOT "join", NULL, q, "peer-user"); assert(r.status == 200 && r.body_len < 2048 && party_size() < 2048); finish_internal(&r); cJSON_Delete(q);
+    /* Nor does a hero so large that the others could not take the party. */
+    cJSON *large = hero("hero-peer"); for (int i = 0; i < 16; ++i) { cJSON *s = one_string("type", "SW.Skin"); set(s, "value", junk(1000)); cJSON_AddItemToArray(get(large, "loadout"), s); }
+    r = command("peer-user", "character", "", large); assert(r.status == 409 && party_size() < 2048); finish_internal(&r);
+    /* As a guest: a second game session under another spelling does not reach our game. */
+    reset(); join_guest(true); clear_events(); cJSON *p = copy(state.party); cJSON_SetNumberValue(get(p, "version"), version(p) + 1);
+    cJSON_AddItemToObject(p, "GameSession", game_session("203.0.113.9", 7777)); cJSON_AddItemToObject(p, "gameSession", game_session("203.0.113.9", 7777));
+    r = send_event("Party", "MemberUpdated", wrap_party(p, NULL)); cJSON_Delete(p); assert(r.status == 200); finish_internal(&r);
+    p = get(events[event_count - 1].body, "party"); char *text = cJSON_PrintUnformatted(p); assert(saw("MemberUpdated") && !strstr(text, "203.0.113.9") && strstr(text, "127.0.0.1")); free(text);
+    /* An error is our own, whatever else the host's contains. */
+    clear_events(); cJSON *error = one_string("error", "X"), *details = cJSON_AddObjectToObject(error, "details"); cJSON_AddStringToObject(details, "errorCode", "COULD_NOT_START_GAME_SERVER"); cJSON_AddNumberToObject(details, "errorCategory", 5);
+    r = send_event("Error", "Error", error); assert(r.status == 200); finish_internal(&r); assert(eq(mcd_js(get(events[0].body, "details"), "errorCategory"), "INTERNAL") && eq(mcd_js(events[0].body, "error"), "INTERNAL"));
+    /* The same for answers, and a large one is not read at all. */
+    reset(); answer_junk = 100; join_guest(false); assert(!get(state.party, "junk"));
+    reset(); answer_junk = ANSWER_MAX; accept_join = true; q = one_string("code", "LAN42"); r = route_as("PUT", PARTY_ROOT "join/code", NULL, q, ""); assert(r.status == 502 && authoritative()); finish_internal(&r); cJSON_Delete(q);
+    /* Errors of another console keep their code; its text cannot make new lines in our log. */
+    mcd_response up = {0}, down = {0}; mcd_error(&up, 403, "PARTY_IS_FULL", "full"); upstream_error(&down, &up); assert(down.status == 403 && strstr((char *)down.body, "\"PARTY_IS_FULL\"")); free(up.body); free(down.body);
+    char line[121]; up = (mcd_response){.body = (unsigned char *)"a\nb\033", .body_len = 4}; assert(eq(printable(&up, line), "a?b?"));
+}
+static void test_couch_guest_with_the_id_of_another(void)
+{
+    /* The other console is there: refused, in any spelling. */
+    reset(); mcd_response r = admit_as("third-user", "hero-third"); assert(r.status == 200); finish_internal(&r);
+    cJSON *q = join_request(1); set(get(q, "partyMembers")->child->next, "userId", cJSON_CreateString("Third-User"));
+    r = route_as("POST", PEER_ROOT "join", NULL, q, "peer-user"); assert(r.status == 400 && count_members(state.party) == 2); finish_internal(&r);
+    cJSON *p = copy(state.party), *m; cJSON_ArrayForEach(m, get(q, "partyMembers")) add_member(p, copy(m)); assert(!party_valid(p, "peer-user", true)); cJSON_Delete(p);
+    /* It comes later: the claim gives way. */
+    reset(); set(q, "code", cJSON_CreateString(mcd_js(state.party, "code"))); r = route_as("POST", PEER_ROOT "join", NULL, q, "peer-user"); assert(r.status == 200 && count_members(state.party) == 3); finish_internal(&r); cJSON_Delete(q);
+    r = admit_as("third-user", "hero-third"); assert(r.status == 200 && count_members(state.party) == 3 && human(state.party, "third-user") && human(state.party, "peer-user")); finish_internal(&r); assert_client_slots();
+}
+static void test_kicked_console_needs_the_new_code(void)
+{
+    reset(); admit(0); cJSON *old = join_request(0);
+    mcd_response r = command(mcd_self.id, "kick", member_id("peer-user"), NULL); assert(r.status == 200); finish_internal(&r);
+    r = knock("peer-user", false); assert(r.status == 403); finish_internal(&r);
+    r = route_as("POST", PEER_ROOT "join", NULL, old, "peer-user"); assert(r.status == 404); finish_internal(&r); cJSON_Delete(old);
+    assert(count_members(state.party) == 1); admit(0); assert(count_members(state.party) == 2);
+    /* Then it is a guest like any other again. */
+    r = command("peer-user", "leave", "", NULL); finish_internal(&r); r = knock("peer-user", false); assert(r.status == 200); finish_internal(&r);
+}
+static void news(int count)
+{
+    batch *b[OUTBOX_MAX + 2]; pthread_mutex_lock(&mu);
+    for (int i = 0; i < count; ++i) { b[i] = reserve(); party_push(b[i], recipients(), "MemberUpdated", NULL); }
+    pthread_mutex_unlock(&mu); while (count) release(b[--count]);
+}
+static unsigned told(const char *user) { unsigned n = 0; for (size_t i = 0; i < sent_count; ++i) n += eq(sent[i].user, user); return n; }
+static void test_slow_guest(void)
+{
+    /* Our game hears everything first, the others everything, and the silent one is not asked twice. */
+    full_group(false); silent = "peer-user"; events_at_send = SIZE_MAX; news(3);
+    assert(event_count == 3 && events_at_send == 3 && told("third-user") == 3 && told("fourth-user") == 3 && silent_calls == 1);
+    news(1); assert(silent_calls == 1 && told("third-user") == 4);
+    /* What is not news still goes out. Its ping brings the party, and then the news again. */
+    silent = NULL; sent_count = 0; found_by("peer-user"); news(1); assert(told("peer-user") == 1);
+    /* One that does not answer at the start is left behind. */
+    silent = "peer-user"; clear_events(); start_host(); assert(!human(state.party, "peer-user") && count_members(state.party) == 3 && state.start_until);
+    /* More than an outbox holds: the rest comes with the ping. */
+    full_group(false); news(OUTBOX_MAX + 2); assert(told("peer-user") < OUTBOX_MAX && state.remotes[remote_slot("peer-user")].lagging && event_count == OUTBOX_MAX + 2);
+    /* A console that does not take our answer to it does not hold up the news for long. */
+    reset(); admit(0); cJSON *q = peer_envelope(); cJSON_AddStringToObject(q, "partyId", pid()); cJSON_AddStringToObject(q, "action", "character"); set(q, "data", hero("hero-new"));
+    mcd_response r = route_as("POST", PEER_ROOT "command", NULL, q, "peer-user"); assert(r.status == 200); drain(); assert(!event_count);
+    state.head->until = 1; drain(); assert(saw("MemberUpdated") && !state.head); finish_internal(&r);
+    /* Many commands, or many waiting batches: refused. */
+    batch *b[QUEUE_MAX]; for (int i = 0; i < QUEUE_MAX; ++i) b[i] = reserve();
+    r = route_as("POST", PEER_ROOT "command", NULL, q, "peer-user"); assert(r.status == 503 && state.queued == QUEUE_MAX); finish_internal(&r); for (int i = 0; i < QUEUE_MAX; ++i) release(b[i]);
+    for (int i = 0; i <= HURRY_MAX; ++i) { r = route_as("POST", PEER_ROOT "command", NULL, q, "peer-user"); finish_internal(&r); } assert(r.status == 503); cJSON_Delete(q);
+    /* Joining a running mission: our game's own news does not wait for the heroes of the guest. */
+    reset(); start_host(); tick(state.start_until - 1, 7788); news_during_grants = true; admit(0); assert(!news_during_grants && count_members(state.party) == 2);
+}
+static void test_lost_start_news(void)
+{
+    reset(); join_guest(false); clear_events(); cJSON *p = copy(state.party); set(p, "gameSession", game_session("10.0.0.39", 7788)); cJSON_SetNumberValue(get(p, "version"), version(p) + 1);
+    private_owner_request(p, remote_session); mcd_response r = send_event("Party", "MemberUpdated", wrap_party(p, NULL)); cJSON_Delete(p);
+    assert(r.status == 200); finish_internal(&r); assert(saw("ServerReady"));
+}
+static void test_grant_renewed_while_leaving(void)
+{
+    reset(); join_guest(true); cJSON *p = copy(state.party), *q = peer_envelope();
+    cJSON_AddStringToObject(q, "partyId", pid()); cJSON_AddStringToObject(q, "sessionId", remote_session); set(q, "grantParty", p);
+    leave_during_grant = true; mcd_response r = route_as("POST", PEER_ROOT "grants", NULL, q, "peer-user"); assert(r.status == 403 && !leave_during_grant); finish_internal(&r); cJSON_Delete(q);
+    assert(eq(issued[0].character, "hero-local") && issued[0].retired && issued[0].grace == 120);
+}
+static void test_heroes_of_one_console_do_not_fill_the_table(void)
+{
+    reset(); start_host(); tick(state.start_until - 1, 7788); char id[32];
+    for (int i = 0; i < BINDING_MAX + 2; ++i) {
+        snprintf(id, sizeof(id), "hero-%d", i); mcd_response r = admit_as("peer-user", id); assert(r.status == 200 && mapped("peer-user", id, state.game_id)); finish_internal(&r);
+        r = command("peer-user", "leave", "", NULL); finish_internal(&r); clear_events();
+    }
+    int held = 0; for (size_t i = 0; i < BINDING_MAX; ++i) held += eq(state.bindings[i].user, "peer-user");
+    assert(held == BINDING_SHARE); mcd_response r = admit_as("third-user", "hero-third"); assert(r.status == 200); finish_internal(&r);
+}
+static void test_stranger_as_heir(void)
+{
+    /* A friend is chosen, also one that is harder to reach. Among strangers one of them carries on. */
+    for (int friends = 1; friends >= 0; --friends) {
+        full_group(false); strcpy(mcd_cfg.tracker, "test"); mcd_cfg.peers[0].stranger = mcd_cfg.peers[2].stranger = true; mcd_cfg.peers[1].stranger = !friends;
+        cJSON *q = peer_envelope(); cJSON_AddStringToObject(q, "partyId", pid()); cJSON_AddBoolToObject(q, "reachable", true);
+        mcd_response r = route_as("POST", PEER_ROOT "ping", NULL, q, "peer-user"); cJSON *o = response_json(&r); finish_internal(&r); cJSON_Delete(q);
+        assert(eq(mcd_js(o, "heir"), friends ? "third-user" : "peer-user") && (get(o, "codeOwner") == NULL) == friends); cJSON_Delete(o);
+    }
+}
 int main(void)
 {
+    test_peer_json_is_rebuilt(); test_couch_guest_with_the_id_of_another(); test_kicked_console_needs_the_new_code(); test_slow_guest(); test_lost_start_news();
+    test_grant_renewed_while_leaving(); test_heroes_of_one_console_do_not_fill_the_table(); test_stranger_as_heir();
     test_group_carries_on();
     test_host_that_connects_to_us();
     test_strangers();

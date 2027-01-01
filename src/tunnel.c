@@ -606,7 +606,7 @@ static mcd_tunnel open_tunnel(bool guest, const unsigned char session[8], const 
             if (t->game >= 0) close(t->game);
             break;
         }
-        if (pthread_create(&t->thread, NULL, work, t)) { close(t->net); close(t->game); pthread_mutex_destroy(&t->mu); break; }
+        if (mcd_thread(&t->thread, work, t)) { close(t->net); close(t->game); pthread_mutex_destroy(&t->mu); break; }
         t->used = true;
         name = t->name;
     }

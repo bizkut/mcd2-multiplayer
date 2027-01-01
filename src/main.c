@@ -93,6 +93,8 @@ int main(int argc, char **argv) {
         mcd_identity_account_name();
         if (mcd_config_validate_identity()) goto done;
         if (mcd_characters_init()) { mcd_log("error", "character initialization failed: errno %d (%s)", errno, strerror(errno)); goto done; }
+        int restored = mcd_characters_restore();
+        if (restored) mcd_notify(restored > 0 ? "Your hero was restored from the backup." : "restore.json is not a backup of one of your heroes.");
         if (mcd_party_init()) { mcd_log("error", "party initialization failed: errno %d (%s)", errno, strerror(errno)); goto done; }
     }
     if (mcd_http_listen()) { mcd_log("error", "cannot bind configured listener"); goto done; }

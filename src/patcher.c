@@ -1879,7 +1879,7 @@ int mcd_patcher_start(void)
     stopping = false;
     status_set(mcd_cfg.offline ? "offline: waiting for supported 01.100.100 game/network state" :
                                 "LAN: waiting for supported 01.100.100 game/network state");
-    int err = pthread_create(&thread, NULL, patch_loop, NULL);
+    int err = mcd_thread(&thread, patch_loop, NULL);
     if (!err) running = true;
     else status_set("cannot start patch thread");
     pthread_mutex_unlock(&lock);

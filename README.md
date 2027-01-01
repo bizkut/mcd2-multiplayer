@@ -49,7 +49,7 @@ Next time the hero is there again: choose **Play Online** and select it. You can
 2. The others enter it.
 3. The one with the code starts a mission.
 
-Everyone needs the same version of mcd2-server.
+You do not need the same version of mcd2-server. The payload tells you if an update is really needed.
 
 Nobody can join without the code, whatever the party settings in the game say.
 
@@ -73,6 +73,17 @@ Everybody else goes back to camp with their progress. One of them becomes the ne
 - Online heroes are saved on your own PS5, in the folder `/data/mcd2-server`. **Copy this folder now and then** as a backup.
 - The game saves about once a minute.
 - Your offline heroes are not touched. Online and offline heroes are separate.
+- While you play with others, the **host's console** sends your progress back to you. Your PS5 refuses a save that would clearly damage
+  your hero. A dishonest host can still cheat, for example remove items, so **play with people you trust** if a hero matters to you.
+
+**Go back to an older save**
+
+Your PS5 keeps the last ten versions of each hero from before you played with others.
+
+1. Close the game.
+2. With FTP, open `/data/mcd2-server/characters`. Choose a file with `.backup-` in its name by its date.
+3. Copy it to `/data/mcd2-server` and name it `restore.json`.
+4. Load the payload again. A message confirms that the hero was restored.
 
 ## If something does not work
 

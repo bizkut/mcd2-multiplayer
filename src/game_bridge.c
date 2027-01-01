@@ -488,7 +488,7 @@ int mcd_game_host_open(uint16_t native_port, const char *session) {
     int rc = 0;
     for (unsigned i = 0; i < SLOTS; ++i) {
         struct slot *s = &bridge.slots[i]; s->public_port = (uint16_t)(mcd_cfg.port + i + 1);
-        if (pthread_create(&s->thread, NULL, worker_main, s)) { rc = -1; break; }
+        if (mcd_thread(&s->thread, worker_main, s)) { rc = -1; break; }
         s->started = true;
     }
     for (unsigned i = 0; !rc && i < SLOTS; ++i) {
@@ -659,7 +659,7 @@ int mcd_game_client_open(const cJSON *d, const char *url) {
         s->expected = host; s->public_port = public_port; s->reverse = reverse;
         s->number = tunnelled ? (uint8_t)number->valueint : 0;
         strcpy(s->identity, identity); strcpy(s->key_hex, key_hex); strcpy(s->user, user); memcpy(s->key, key, 32);
-        if (pthread_create(&s->thread, NULL, worker_main, s)) { clear_member(s); s->failed = s->initialized = true; }
+        if (mcd_thread(&s->thread, worker_main, s)) { clear_member(s); s->failed = s->initialized = true; }
         else s->started = true;
     }
     uint64_t epoch = bridge.epoch;

@@ -189,36 +189,34 @@ void mcd_pair_retire(const mcd_pair *pair) {
     pthread_mutex_unlock(&links_mu);
 }
 
-const mcd_pair *mcd_pair_add(const char *id, uint32_t ipv4, int port, const char *key, const char *proof) {
+const mcd_pair *mcd_pair_add(const char *id, uint32_t ipv4, int port, const char *key) {
     char ip[INET_ADDRSTRLEN];
     struct in_addr address = { .s_addr = ipv4 };
-    if (!mcd_safe_id(id) || strlen(id) >= MCD_ID_CAP || !strcmp(id, mcd_self.id) || !mcd_token_hex(key) || !mcd_token_hex(proof) ||
+    if (!mcd_safe_id(id) || strlen(id) >= MCD_ID_CAP || !strcmp(id, mcd_self.id) || !mcd_token_hex(key) ||
         !inet_ntop(AF_INET, &address, ip, sizeof(ip))) return NULL;
     char url[sizeof(links[0].pair.url)];
     if (port) snprintf(url, sizeof(url), "https://%s:%d", ip, port);
     else snprintf(url, sizeof(url), "https://guest/%s", id);
     const mcd_pair *added = NULL;
     unsigned neighbours = 0;
-    bool refused = false;
     pthread_mutex_lock(&links_mu);
     for (size_t i = 0; i < MCD_LINKS_MAX; ++i) {
         mcd_pair *pair = &links[i].pair;
         if (links[i].state != LINK_LIVE) continue;
         if (strcmp(pair->id, id)) { if (pair->guest == !port && pair->ipv4 == ipv4) ++neighbours; continue; }
-        if (!mcd_secret_equal(pair->proof, proof)) refused = true;
-        else if (!strcmp(pair->url, url) && !strcmp(pair->key, key)) {
+        if (!strcmp(pair->url, url) && !strcmp(pair->key, key)) {
             __atomic_store_n(&pair->ipv4, ipv4, __ATOMIC_RELAXED);
             added = pair;
         }
     }
     /* One address cannot use up all the slots; a party has four consoles. */
-    if (refused || neighbours >= MCD_PEERS_MAX) { pthread_mutex_unlock(&links_mu); return NULL; }
+    if (neighbours >= MCD_PEERS_MAX) { pthread_mutex_unlock(&links_mu); return NULL; }
     for (size_t i = 0; i < MCD_LINKS_MAX && !added; ++i) {
         if (links[i].state == LINK_LIVE || links[i].holders ||
             (links[i].state == LINK_RETIRED && link_clock() - links[i].retired < 60)) continue;
         mcd_pair *pair = &links[i].pair;
         memset(pair, 0, sizeof(*pair));
-        strcpy(pair->id, id); strcpy(pair->key, key); strcpy(pair->proof, proof); strcpy(pair->url, url);
+        strcpy(pair->id, id); strcpy(pair->key, key); strcpy(pair->url, url);
         pair->ipv4 = ipv4; pair->guest = !port; pair->dial = port != 0;
         for (size_t j = 0; j < MCD_LINKS_MAX; ++j)
             if (links[j].state == LINK_LIVE && !strcmp(links[j].pair.id, id)) retire_link(j);
@@ -591,6 +589,16 @@ const char *mcd_js(const cJSON *obj, const char *key) {
 cJSON *mcd_parse_body(const mcd_request *req) {
     return mcd_parse_json(req->body, req->body_len);
 }
+/* The default size differs between systems. This one has room for JSON of the greatest depth. */
+int mcd_thread(pthread_t *thread, void *(*run)(void *), void *arg) {
+    pthread_attr_t attr;
+    int error = pthread_attr_init(&attr);
+    if (error) return error;
+    if (!(error = pthread_attr_setstacksize(&attr, 512 * 1024))) error = pthread_create(thread, &attr, run, arg);
+    pthread_attr_destroy(&attr);
+    return error;
+}
+
 cJSON *mcd_parse_json(const unsigned char *text, size_t size) {
     if (!text || !size || size > MCD_BODY_MAX || !mcd_utf8(text, size)) return NULL;
     bool str = false;

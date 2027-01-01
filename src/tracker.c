@@ -214,23 +214,22 @@ static int lookup(const char *id, char host[MCD_ID_CAP], struct sockaddr_in *add
 int mcd_tracker_pair(const char *host, const struct sockaddr_in *address, const unsigned char secret[32],
                      mcd_contact_kind kind, const char **why)
 {
-    char key[MCD_TOKEN_CAP], proof[MCD_TOKEN_CAP];
+    char key[MCD_TOKEN_CAP];
     const mcd_pair *old = mcd_pair_by_id(host);
     bool configured = old && mcd_pair_slot(old) < MCD_PAIRS_MAX;
     /* A configured console keeps its key; if it is reached over the Internet, only
      * its address may be out of date. */
     if (configured && !old->dial) return 0;
-    if (configured) {
-        strcpy(key, old->key); memset(proof, '0', sizeof(proof) - 1); proof[sizeof(proof) - 1] = 0;
-    } else if (mcd_http_contact(host, address, kind, secret, key, proof)) {
+    if (configured) strcpy(key, old->key);
+    else if (mcd_http_contact(host, address, kind, secret, key)) {
         mcd_log("tracker", "the host did not answer errno=%d", errno);
         *why = "The host's console cannot be reached. Its router has to open the ports.";
         /* It may still be connected to us, as a former guest of ours. */
         return old ? 0 : 502;
     }
-    const mcd_pair *pair = mcd_pair_add(host, address->sin_addr.s_addr, ntohs(address->sin_port), key, proof);
+    const mcd_pair *pair = mcd_pair_add(host, address->sin_addr.s_addr, ntohs(address->sin_port), key);
     mbedtls_platform_zeroize(key, sizeof(key));
-    if (!pair) { mcd_log("tracker", "this host is not the console that had this id before"); return 503; }
+    if (!pair) { mcd_log("tracker", "no room for another console"); return 503; }
     if (pair != old) {
         if (old && !configured) mcd_http_retire(old);
         if (mcd_http_dial_pair(pair)) return 503;
@@ -578,7 +577,7 @@ static void called_back(const cJSON *call)
     call_back *c = calloc(1, sizeof(*c));
     pthread_t worker;
     if (c) { strcpy(c->friend, friend); c->address = address; memcpy(c->secret, own.secret, 32); }
-    if (!c || pthread_create(&worker, NULL, call_work, c)) { free(c); calling = false; return; }
+    if (!c || mcd_thread(&worker, call_work, c)) { free(c); calling = false; return; }
     pthread_detach(worker);
 }
 
@@ -756,7 +755,7 @@ int mcd_tracker_start(void)
 {
     if (!mcd_cfg.tracker[0] || mcd_cfg.offline || running) return 0;
     stop = ended = false;
-    if (pthread_create(&thread, NULL, work, NULL)) return -1;
+    if (mcd_thread(&thread, work, NULL)) return -1;
     running = true;
     return 0;
 }

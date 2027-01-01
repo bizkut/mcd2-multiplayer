@@ -31,7 +31,7 @@ int mcd_http_dial_pair(const mcd_pair *pair);
 void mcd_http_retire(const mcd_pair *pair);
 /* First contact by party code: agree with this host on a random pair key. */
 int mcd_http_contact(const char *host_id, const struct sockaddr_in *address, mcd_contact_kind kind,
-                     const unsigned char secret[32], char key[MCD_TOKEN_CAP], char proof[MCD_TOKEN_CAP]);
+                     const unsigned char secret[32], char key[MCD_TOKEN_CAP]);
 /* An outgoing socket that shutdown can interrupt. */
 int mcd_http_connect(const struct sockaddr_in *address, int64_t deadline, int *slot);
 void mcd_http_disconnect(int fd, int slot);

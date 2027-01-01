@@ -50,6 +50,21 @@ The payload uses TCP 8092 and UDP 8093 to 8095. It asks the router to open them 
 The last case works for party codes, not yet for matchmaking. Everything between consoles is encrypted, also through the relay. The relay has a
 monthly limit.
 
+## Protection against other consoles
+
+Everything that another console sends is checked as if it came from an attacker.
+
+- **Identity:** the id of a console is the fingerprint of its public key (X25519, made from the secret in `identity.json`). In a first
+  contact both consoles prove that they have the private key, and compute the key of their connection from it. Knowing a party code or
+  an id is not enough to pose as somebody else.
+- **Messages:** sizes, depth and the work for one message are limited. Party messages are rebuilt from known, checked fields; nothing else
+  reaches the game.
+- **Heroes:** only the host of your current mission can write, and only the hero you play. Its saves are compared with yours: another
+  hero, another format, a lower level, less story, missing parts or an empty inventory are refused.
+- **Backups:** `characters/<hero>.backup-0` to `-9`, at most one in 30 minutes, made before a mission with others.
+- **Not covered:** a host decides what happens in its game, so it can cheat with loot. The network code of the game itself receives the packets
+  of players in the party directly; mcd2-server limits their number and size, not their content.
+
 ## Settings
 
 `/data/mcd2-server/server.conf`, one `name=value` per line. Without the file the built-in values apply. With a file, **only** what it

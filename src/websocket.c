@@ -66,7 +66,7 @@ static int presence_start(void) {
     pthread_mutex_lock(&lifecycle_mu);
     int result = lifecycle_stopped ? -1 : 0;
     if (!result && !lifecycle_started) {
-        result = pthread_create(&lifecycle_thread, NULL, presence_worker, NULL);
+        result = mcd_thread(&lifecycle_thread, presence_worker, NULL);
         if (!result) lifecycle_started = true;
     }
     pthread_mutex_unlock(&lifecycle_mu);

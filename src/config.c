@@ -1,4 +1,5 @@
 #include "transport.h"
+#include "keys.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -287,32 +288,11 @@ void mcd_identity_account_name(void) {
 #endif
 }
 
-int mcd_identity_init(void) {
-    if (mcd_identity_read() == 0) return 0;
-    if (errno != ENOENT) {
-        int saved = errno;
-        mcd_log("error", "private identity read failed: errno %d (%s)", saved, strerror(saved));
-        errno = saved;
-        return -1;
-    }
-    mcd_log("info", "identity file missing; generating local identity");
-    mcd_identity new_id;
-    mcd_uuid(new_id.id);
-    if (!new_id.id[0] || mcd_random_hex(new_id.token, (MCD_TOKEN_CAP - 1) / 2) < 0) {
-        int saved = errno;
-        mcd_log("error", "identity entropy generation failed: errno %d (%s)", saved, strerror(saved));
-        errno = saved;
-        return -1;
-    }
-    snprintf(new_id.name, sizeof(new_id.name), "LAN-%.8s", new_id.id);
+static int identity_write(const mcd_identity *identity) {
     cJSON *json = cJSON_CreateObject();
-    if (!json || !cJSON_AddStringToObject(json, "id", new_id.id) ||
-        !cJSON_AddStringToObject(json, "name", new_id.name) ||
-        !cJSON_AddStringToObject(json, "token", new_id.token)) {
-        cJSON_Delete(json);
-        return -1;
-    }
-    char *text = cJSON_PrintUnformatted(json);
+    bool made = json && cJSON_AddStringToObject(json, "id", identity->id) &&
+                cJSON_AddStringToObject(json, "name", identity->name) && cJSON_AddStringToObject(json, "token", identity->token);
+    char *text = made ? cJSON_PrintUnformatted(json) : NULL;
     cJSON_Delete(json);
     if (!text) return -1;
     char path[sizeof(mcd_cfg.data_dir) + sizeof("/identity.json")];
@@ -320,9 +300,37 @@ int mcd_identity_init(void) {
     int status = mcd_atomic_write(path, text, strlen(text), 0600);
     int saved = errno;
     cJSON_free(text);
-    if (!status) mcd_self = new_id;
     if (status) mcd_log("error", "private identity atomic write failed: errno %d (%s)", saved, strerror(saved));
-    else mcd_log("info", "private identity persisted");
     errno = saved;
     return status;
+}
+
+int mcd_identity_init(void) {
+    mcd_identity next = {0};
+    char public[MCD_TOKEN_CAP];
+    bool found = !mcd_identity_read();
+    if (!found && errno != ENOENT) {
+        int saved = errno;
+        mcd_log("error", "private identity read failed: errno %d (%s)", saved, strerror(saved));
+        errno = saved;
+        return -1;
+    }
+    if (found) next = mcd_self;
+    else if (mcd_random_hex(next.token, (MCD_TOKEN_CAP - 1) / 2) < 0) {
+        mcd_log("error", "identity entropy generation failed: errno %d (%s)", errno, strerror(errno));
+        return -1;
+    }
+    if (mcd_keys_public(next.token, public)) return -1;
+    mcd_keys_id(public, next.id);
+    if (found && !strcmp(next.id, mcd_self.id)) return 0;
+    if (found && mcd_cfg.peer_count) {
+        /* The consoles in server.conf know us by it. */
+        mcd_log("info", "this id was chosen by hand: party codes need a new one");
+        return 0;
+    }
+    if (!found) snprintf(next.name, sizeof(next.name), "LAN-%.8s", next.id);
+    if (identity_write(&next)) return -1;
+    mcd_self = next;
+    mcd_log("info", "private identity persisted");
+    return 0;
 }

@@ -73,7 +73,8 @@ int main(void)
     struct ifaddrs *list, *i; struct sockaddr_in server = { .sin_family = AF_INET };
     assert(!getifaddrs(&list));
     for (i = list; i; i = i->ifa_next)
-        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr) >> 24 != 127)
+        if (i->ifa_addr && i->ifa_addr->sa_family == AF_INET && mcd_is_lan_ip(((struct sockaddr_in *)i->ifa_addr)->sin_addr) &&
+            ntohl(((struct sockaddr_in *)i->ifa_addr)->sin_addr.s_addr) >> 24 != 127)
             server.sin_addr = ((struct sockaddr_in *)i->ifa_addr)->sin_addr;
     freeifaddrs(list);
     if (!server.sin_addr.s_addr) { puts("tunnel checks skipped: no network"); return 0; }

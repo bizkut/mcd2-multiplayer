@@ -25,6 +25,7 @@ bool mcd_is_lan_ip(struct in_addr ip) { (void)ip; return true; }
 int mcd_socket_init(int fd) { return fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK); }
 bool mcd_party_online(void) { return online; }
 void mcd_log(const char *level, const char *format, ...) { (void)level; (void)format; }
+int mcd_thread(pthread_t *thread, void *(*run)(void *), void *arg) { return pthread_create(thread, NULL, run, arg); }
 int64_t mcd_deadline(unsigned milliseconds)
 {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);

@@ -19,6 +19,7 @@ static int64_t peer_mono(void) {
 #endif
 
 #define REV_MAX UINT64_C(9007199254740991)
+#define ANSWER_MAX (64u * 1024)
 
 struct peer_character {
     char owner[MCD_ID_CAP], key[MCD_ID_CAP], session[MCD_ID_CAP];
@@ -220,12 +221,48 @@ static void missing(mcd_response *res) { mcd_error(res, 404, "CHARACTER_NOT_FOUN
 static void conflict(mcd_response *res) { mcd_error(res, 409, "INVALID_STATE", "Character revision does not match"); }
 static void invalid_upstream(mcd_response *res) { mcd_error(res, 502, "INTERNAL", "Invalid response from character owner"); }
 
-static void forward_error(mcd_response *res, mcd_response *upstream) {
-    mcd_empty(res, upstream->status);
-    res->body = upstream->body;
-    res->body_len = upstream->body_len;
-    if (res->body_len) snprintf(res->content_type, sizeof(res->content_type), "application/json");
+/* Takes the body. Saves go another way; everything else is small. */
+static cJSON *upstream_json(mcd_response *upstream) {
+    cJSON *obj = upstream->body_len <= ANSWER_MAX ? mcd_parse_json(upstream->body, upstream->body_len) : NULL;
+    free(upstream->body);
     upstream->body = NULL;
+    return obj;
+}
+
+static void forward_error(mcd_response *res, mcd_response *upstream) {
+    cJSON *obj = upstream_json(upstream);
+    const char *code = mcd_js(cJSON_GetObjectItemCaseSensitive(obj, "details"), "errorCode");
+    if (*code) mcd_error(res, upstream->status, code, "The owner of the character refused the request");
+    else mcd_empty(res, upstream->status);
+    cJSON_Delete(obj);
+}
+
+static bool add(cJSON *obj, const char *name, cJSON *item) {
+    if (item && (name ? cJSON_AddItemToObject(obj, name, item) : cJSON_AddItemToArray(obj, item))) return true;
+    cJSON_Delete(item);
+    return false;
+}
+
+/* What the game gets to know about a guest's hero: the checked fields of the owner's
+ * answer and our own URL. A field that is there twice, in any spelling, ends here. */
+static cJSON *guest_metadata(const cJSON *obj, const char *capability) {
+    const char *id = mcd_js(obj, "id");
+    cJSON *out = cJSON_CreateObject(), *loadout = cJSON_CreateArray(), *entry;
+    bool ok = out && loadout;
+    cJSON_ArrayForEach(entry, cJSON_GetObjectItemCaseSensitive(obj, "loadout")) {
+        cJSON *slot = cJSON_CreateObject();
+        ok = ok && slot && cJSON_AddStringToObject(slot, "type", mcd_js(entry, "type")) &&
+             cJSON_AddStringToObject(slot, "value", mcd_js(entry, "value"));
+        if (ok) ok = add(loadout, NULL, slot);
+        else cJSON_Delete(slot);
+    }
+    ok = ok && cJSON_AddStringToObject(out, "id", id) && cJSON_AddStringToObject(out, "type", mcd_js(obj, "type")) &&
+         cJSON_AddStringToObject(out, "playerType", mcd_js(obj, "playerType"));
+    if (ok) ok = add(out, "loadout", loadout);
+    else cJSON_Delete(loadout);
+    if (ok && add(out, "sasUrl", mcd_character_sas(id, capability))) return out;
+    cJSON_Delete(out);
+    return NULL;
 }
 
 static int send_peer(const struct peer_character *mapping, const char *method, const char *suffix,
@@ -250,11 +287,10 @@ static bool resync(struct peer_character *mapping, mcd_response *res) {
         forward_error(res, &upstream);
         return false;
     }
-    cJSON *obj = mcd_parse_json(upstream.body, upstream.body_len);
+    cJSON *obj = upstream_json(&upstream);
     uint64_t rev, op, op_rev;
     bool valid = upstream.status == 200 && read_status(obj, &rev, &op, &op_rev);
     cJSON_Delete(obj);
-    free(upstream.body);
     if (!valid) { invalid_upstream(res); return false; }
     /* Adopt only our own ambiguous operation, or proof it never committed.
        An unrelated owner write remains a conflict until an explicit metadata load. */
@@ -300,8 +336,7 @@ static void relay(struct peer_character *mapping, const mcd_request *req, bool b
         snprintf(res->content_type, sizeof(res->content_type), "application/json");
         return;
     }
-    cJSON *obj = mcd_parse_json(upstream.body, upstream.body_len);
-    free(upstream.body);
+    cJSON *obj = upstream_json(&upstream);
     uint64_t rev = 0, op = 0, op_rev = 0;
     bool valid = read_status(obj, &rev, &op, &op_rev);
     if (put && upstream.status == 201 && valid && op == mapping->operation + 1 &&
@@ -322,20 +357,10 @@ static void relay(struct peer_character *mapping, const mcd_request *req, bool b
         mapping->operation = op;
         mapping->operation_revision = op_rev;
         mapping->ambiguous = false;
-        /* Native turns SAS metadata into PUT headers. This local proxy needs
-           none of the owner's transport headers, even when wire-valid strings. */
-        cJSON *sas = mcd_character_sas(id, mapping->blob_cap);
-        if (!sas || !cJSON_ReplaceItemInObjectCaseSensitive(obj, "sasUrl", sas)) {
-            cJSON_Delete(sas); cJSON_Delete(obj);
-            mcd_error(res, 500, "INTERNAL", "Could not build character URL");
-            return;
-        }
-        if (!update(mapping)) { cJSON_Delete(obj); denied(res); return; }
-        cJSON_DeleteItemFromObjectCaseSensitive(obj, "revision");
-        cJSON_DeleteItemFromObjectCaseSensitive(obj, "lastOperation");
-        cJSON_DeleteItemFromObjectCaseSensitive(obj, "lastOperationRevision");
-        mcd_json(res, 200, obj);
-        return;
+        cJSON *out = guest_metadata(obj, mapping->blob_cap);
+        if (!out) mcd_error(res, 500, "INTERNAL", "Could not build character metadata");
+        else if (update(mapping)) mcd_json(res, 200, out);
+        else { cJSON_Delete(out); denied(res); }
     } else {
         if (put) { mapping->ambiguous = true; update(mapping); }
         invalid_upstream(res);

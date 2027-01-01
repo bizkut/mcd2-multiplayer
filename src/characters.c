@@ -30,6 +30,13 @@ int64_t mcd_characters_test_mono(void);
 #define INDEX_FILE "index.json"
 #define REV_MAX UINT64_C(9007199254740991) /* Largest exact cJSON integer. */
 #define HERO_LIMIT 10
+#define BACKUPS 10 /* per hero, from before sessions with others */
+#ifdef MCD_CHARACTERS_TESTING
+extern int mcd_characters_test_backup_seconds;
+#define BACKUP_SECONDS mcd_characters_test_backup_seconds
+#else
+#define BACKUP_SECONDS 1800 /* so that many short sessions do not push out the good ones */
+#endif
 #define SAVE_SLOTS 3 /* Current, previous, and staging (without displacing either). */
 
 pthread_mutex_t mcd_characters_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -41,7 +48,7 @@ struct character_grant {
     char host[MCD_ID_CAP], key[MCD_ID_CAP], session[MCD_ID_CAP];
     char token[MCD_TOKEN_CAP], incarnation[MCD_TOKEN_CAP];
     uint64_t first_revision, last_operation, last_operation_revision;
-    int64_t deadline;
+    int64_t deadline, retired_at;
     bool retired;
 };
 static struct character_grant grants[MCD_PEER_CHARACTERS_MAX];
@@ -321,6 +328,10 @@ static bool purge_blobs(const char *key) {
     char start[MCD_ID_CAP + 24];
     snprintf(start, sizeof(start), "%s.session-start", key);
     if (unlinkat(save_dir, start, 0) < 0 && errno != ENOENT) ok = false;
+    for (int i = 0; i < BACKUPS; ++i) {
+        snprintf(start, sizeof(start), "%s.backup-%d", key, i);
+        if (unlinkat(save_dir, start, 0) < 0 && errno != ENOENT) ok = false;
+    }
     return ok;
 }
 
@@ -409,6 +420,120 @@ bool mcd_character_save_valid(const unsigned char *body, size_t size) {
     bool valid = save_shape(json) && finite_numbers(json);
     cJSON_Delete(json);
     return valid;
+}
+
+static const char *const core_quests[] = {"CA00", "CA01", "CA01_B", "CA02", "CA02_C", "CA02_B", "CA03", "CA04",
+                                          "CA07", "CA05", "CA06", "CA08", "CA08_B", "CA09", "CA10"};
+static int completed_story(const cJSON *save) {
+    bool done[sizeof(core_quests) / sizeof(*core_quests)] = {false};
+    int count = 0;
+    const cJSON *quest;
+    cJSON_ArrayForEach(quest, field(field(save, "quest"), "Quests"))
+        for (size_t i = 0; i < sizeof(done) / sizeof(*done); ++i)
+            if (!done[i] && !strcmp(mcd_js(quest, "QuestName"), core_quests[i]) && !strcmp(mcd_js(quest, "State"), "Completed")) {
+                done[i] = true; ++count;
+            }
+    return count;
+}
+
+/* The game reads names without regard to case. */
+static const cJSON *named(const cJSON *obj, const char *name) { return cJSON_GetObjectItem(obj, name); }
+
+/* So much work, and no more, for one save: the lists of cJSON have to be searched from the start. */
+#define CHECK_STEPS 20000000u
+
+/* A name that comes twice could hide the value that the game takes behind the one that we check. */
+static bool unique_names(const cJSON *node, unsigned *steps) {
+    for (const cJSON *item = node->child; item; item = item->next) {
+        if (cJSON_IsObject(node))
+            for (const cJSON *other = item->next; other; other = other->next)
+                if (!*steps || !--*steps || !strcasecmp(item->string, other->string)) return false;
+        if (item->child && !unique_names(item, steps)) return false;
+    }
+    return true;
+}
+
+static bool same_kind(const cJSON *a, const cJSON *b) {
+    return cJSON_IsBool(a) ? cJSON_IsBool(b) : (a->type & 0xff) == (b->type & 0xff);
+}
+/* Everything that the old save has too is of the same kind in the new one. */
+static bool same_kinds(const cJSON *old, const cJSON *new, unsigned *steps) {
+    if (!same_kind(old, new)) return false;
+    const cJSON *item, *next = new->child;
+    if (cJSON_IsObject(old)) cJSON_ArrayForEach(item, old) {
+        const cJSON *other = next; /* nearly always in the same order */
+        if (!other || strcasecmp(other->string, item->string))
+            for (other = new->child; other && strcasecmp(other->string, item->string); other = other->next)
+                if (!*steps || !--*steps) return false;
+        if (!other) continue;
+        next = other->next;
+        if (!same_kinds(item, other, steps)) return false;
+    }
+    if (cJSON_IsArray(old) && old->child) cJSON_ArrayForEach(item, new) {
+        const cJSON *like = old->child;
+        while (like && !same_kind(like, item)) { if (!*steps || !--*steps) return false; like = like->next; }
+        if (!like || !same_kinds(like, item, steps)) return false;
+    }
+    return true;
+}
+static bool has_all(const cJSON *old, const cJSON *new) {
+    const cJSON *item;
+    cJSON_ArrayForEach(item, old) if (!named(new, item->string)) return false;
+    return true;
+}
+
+static double attribute(const cJSON *save, const char *name) {
+    const cJSON *a;
+    double value = -1;
+    cJSON_ArrayForEach(a, named(named(save, "Ability"), "Attributes")) {
+        const cJSON *now = named(a, "CurrentValue");
+        if (!strcasecmp(mcd_js(a, "AttributeName"), name) && cJSON_IsNumber(now)) value = value < 0 ? now->valuedouble : fmin(value, now->valuedouble);
+    }
+    return value;
+}
+
+/* A host sends back the hero that played with it. Why this save would damage the hero, or NULL. Rules
+ * only for what never happens in an honest game: a refused save costs the progress of the session. */
+static const char *harm(const char *key, const unsigned char *before, size_t before_size,
+                        const unsigned char *after, size_t after_size) {
+    const char *why = NULL;
+    if (after_size > 1024 * 1024 && after_size / 4 > before_size) return "far too large";
+    cJSON *o = mcd_parse_json(before, before_size), *n = mcd_parse_json(after, after_size);
+    const cJSON *old = named(o, "CharacterSaveV1"), *new = named(n, "CharacterSaveV1"), *item, *toggle;
+    unsigned steps = CHECK_STEPS;
+    if (!old) goto done; /* nothing to compare with */
+    if (!new || !unique_names(n, &steps) || !same_kinds(o, n, &steps)) { why = "another structure"; goto done; }
+    /* The game does not load a hero of a version or with a part that it does not know. */
+    const cJSON *format = named(n, "SerializeMeta");
+    cJSON_ArrayForEach(item, named(o, "SerializeMeta")) {
+        const cJSON *other = named(format, item->string);
+        if (!other || strcmp(mcd_js(named(o, "SerializeMeta"), item->string), mcd_js(format, other->string)) ||
+            (cJSON_IsNumber(item) && item->valuedouble != other->valuedouble)) { why = "another format"; goto done; }
+    }
+    if (!has_all(old, new)) { why = "a part is missing"; goto done; }
+    cJSON_ArrayForEach(item, old) if (cJSON_IsObject(item) && !has_all(item, named(new, item->string))) { why = "a part is missing"; goto done; }
+    const cJSON *was = named(old, "MetaData"), *is = named(new, "MetaData");
+    cJSON_ArrayForEach(item, named(is, "ReleaseToggles")) {
+        bool known = false;
+        cJSON_ArrayForEach(toggle, named(was, "ReleaseToggles")) known |= cJSON_IsString(toggle) && cJSON_IsString(item) && !strcmp(toggle->valuestring, item->valuestring);
+        if (!known) { why = "another format"; goto done; }
+    }
+    char id[MCD_ID_CAP];
+    if (mcd_character_key(mcd_js(was, "CharacterId"), id) && !strcmp(id, key) &&
+        (!mcd_character_key(mcd_js(is, "CharacterId"), id) || strcmp(id, key))) { why = "another hero"; goto done; }
+    const cJSON *level = named(was, "Level"), *now = named(is, "Level");
+    if ((cJSON_IsNumber(level) && (now->valuedouble < level->valuedouble || now->valuedouble > 100)) ||
+        attribute(new, "Level") < attribute(old, "Level")) { why = "the level went down"; goto done; }
+    if (completed_story(new) < completed_story(old)) { why = "the story went back"; goto done; }
+    const cJSON *items = named(named(old, "Inventory"), "Entries");
+    if (items && items->child) {
+        const cJSON *left = named(named(new, "Inventory"), "Entries");
+        if (!left->child) why = "the inventory is empty";
+        cJSON_ArrayForEach(item, left) if (!has_all(items->child, item)) { why = "an item is not complete"; break; }
+    }
+done:
+    cJSON_Delete(o); cJSON_Delete(n);
+    return why;
 }
 
 static unsigned char *read_blob(int fd, size_t *size) {
@@ -715,8 +840,6 @@ cJSON *mcd_character_selected(void) {
 }
 
 void mcd_character_traits(int *story, int *level, int *difficulty, char area[MCD_AREA_CAP]) {
-    static const char *const core[] = {"CA00", "CA01", "CA01_B", "CA02", "CA02_C", "CA02_B", "CA03", "CA04",
-                                       "CA07", "CA05", "CA06", "CA08", "CA08_B", "CA09", "CA10"};
     char key[MCD_ID_CAP];
     int fd = -1;
     *story = 0; *level = 1; *difficulty = 1; area[0] = 0;
@@ -731,11 +854,8 @@ void mcd_character_traits(int *story, int *level, int *difficulty, char area[MCD
     unsigned char *bytes = read_blob(fd, &size);
     cJSON *o = bytes ? mcd_parse_json(bytes, size) : NULL;
     free(bytes);
-    const cJSON *save = field(o, "CharacterSaveV1"), *meta = field(save, "MetaData"), *quest;
-    cJSON_ArrayForEach(quest, field(field(save, "quest"), "Quests"))
-        for (size_t i = 0; i < sizeof(core) / sizeof(*core); ++i)
-            if (!strcmp(mcd_js(quest, "QuestName"), core[i]) && !strcmp(mcd_js(quest, "State"), "Completed")) ++*story;
-    if (*story > 15) *story = 15;
+    const cJSON *save = field(o, "CharacterSaveV1"), *meta = field(save, "MetaData");
+    *story = completed_story(save);
     const cJSON *number = field(meta, "Level");
     if (cJSON_IsNumber(number)) *level = number->valueint < 1 ? 1 : number->valueint > 100 ? 100 : number->valueint;
     const char *place = mcd_js(meta, "CurrentLocation");
@@ -928,6 +1048,45 @@ static bool grant_character_selected(const cJSON *entry, const char *character_i
          !strcasecmp(mcd_js(field(index_json, "primary"), "characterId"), character_id)));
 }
 
+/* One of ten older saves that the player can go back to. Joining must not fail because of it. */
+static void keep_backup(const char *key, const void *bytes, size_t size) {
+    cJSON *next = cJSON_Duplicate(index_json, true), *entry = field(records(next), key);
+    const cJSON *at = field(entry, "backupAt"), *slot = field(entry, "backupSlot");
+    double now = (double)time(NULL);
+    int n = integer_between(slot, 0, BACKUPS - 1) ? (slot->valueint + 1) % BACKUPS : 0;
+    char name[MCD_ID_CAP + 24];
+    snprintf(name, sizeof(name), "%s.backup-%d", key, n);
+    if (!entry || (cJSON_IsNumber(at) && now >= at->valuedouble && now - at->valuedouble < BACKUP_SECONDS) ||
+        write_file(name, bytes, size) != 0 || !set_owned(entry, "backupAt", cJSON_CreateNumber(now)) ||
+        !set_owned(entry, "backupSlot", cJSON_CreateNumber(n))) { cJSON_Delete(next); return; }
+    (void)commit_index(next);
+}
+
+/* The player copied a backup to restore.json: 1 when it is the hero's save now, 0 without such a file. */
+int mcd_characters_restore(void) {
+    int root = mcd_open_dir(mcd_cfg.data_dir, 0777);
+    int fd = root < 0 ? -1 : openat(root, "restore.json", O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) { if (root >= 0) close(root); return 0; }
+    struct stat st;
+    size_t size = 0;
+    int result = -1;
+    /* Written by FTP, so everybody may write it. */
+    unsigned char *bytes = !fstat(fd, &st) && S_ISREG(st.st_mode) && !fchmod(fd, 0600) ? read_blob(fd, &size) : (close(fd), NULL);
+    cJSON *o = bytes ? mcd_parse_json(bytes, size) : NULL;
+    char key[MCD_ID_CAP];
+    if (mcd_character_key(mcd_js(field(field(o, "CharacterSaveV1"), "MetaData"), "CharacterId"), key)) {
+        pthread_mutex_lock(&mcd_characters_lock);
+        cJSON *entry = owned(key);
+        if (active(entry) && commit_blob(key, entry, bytes, size)) result = 1;
+        pthread_mutex_unlock(&mcd_characters_lock);
+    }
+    cJSON_Delete(o); free(bytes);
+    /* Only once, also when it was no good. */
+    if (renameat(root, "restore.json", root, result > 0 ? "restored.json" : "not-restored.json")) unlinkat(root, "restore.json", 0);
+    close(root);
+    return result;
+}
+
 /* Exactly one immutable session-start save per owned hero. A different, locally
    approved session replaces it; reauthorization in the SAME session preserves it.
    Old grants are fenced before replacing it, including on preparation failure. */
@@ -953,6 +1112,7 @@ static bool prepare_session_start(const char *key, const char *session, const vo
     snprintf(name, sizeof(name), "%s.session-start", key);
     if (rev) {
         if (write_file(name, bytes, size) != 0) return false;
+        keep_backup(key, bytes, size);
     } else if (unlinkat(save_dir, name, 0) < 0 && errno != ENOENT) return false;
     cJSON *ready = cJSON_Duplicate(index_json, true);
     if (!ready || !set_owned(field(records(ready), key), "rollbackReady", cJSON_CreateBool(true))) {
@@ -1069,6 +1229,7 @@ void mcd_character_grant_retire(const char *host_id, const char *character_id,
         if (strcmp(grant->host, host_id) || strcmp(grant->key, key) || strcmp(grant->session, session)) continue;
         if (!grace_seconds) memset(grant, 0, sizeof(*grant));
         else {
+            if (!grant->retired) grant->retired_at = now;
             grant->retired = true;
             if (grant->deadline > deadline) grant->deadline = deadline;
         }
@@ -1131,13 +1292,26 @@ static void owner_put(const mcd_request *req, const char *key, mcd_response *res
     if (!valid && fd >= 0) close(fd);
     bool readable = !before || bytes;
     bool same = valid && bytes && size == req->body_len && !memcmp(bytes, req->body, size);
+    const char *why = bytes && !same ? harm(key, bytes, size, req->body, req->body_len) : NULL;
     free(bytes);
+    static _Atomic int64_t told;
+    if (why) {
+        mcd_log("save", "refused a save from the host: %s", why);
+        int64_t now = character_mono();
+        if (!told || now - told > 600) {
+            told = now;
+            mcd_notify("The host sent a save that would damage your hero. It was refused. Better leave this game.");
+        }
+        valid = false;
+    }
     pthread_mutex_lock(&mcd_characters_lock);
     entry = owned(key);
     struct character_grant *grant = grant_request(req, key, entry, true, &expected, &operation);
     if (!grant) forbidden(res);
     else if (!valid) invalid(res);
     else if (!readable) internal(res);
+    /* We left and play on with the hero. The last save of the old host comes within seconds, or would undo that. */
+    else if (grant->retired && before != grant->last_operation_revision && character_mono() - grant->retired_at > 20) forbidden(res);
     else if (revision(entry) != before) revision_conflict(res);
     else if (operation == grant->last_operation && operation &&
              grant->last_operation_revision == before && same) {
