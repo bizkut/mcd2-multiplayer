@@ -1,0 +1,17 @@
+name: Test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14" # the network tests need TLS with pre-shared keys (3.13 or later)
+      - run: sudo apt-get update && sudo apt-get install -y clang lld llvm
+      - run: make host CC=clang
+      - run: make check CC=clang

@@ -1,0 +1,14 @@
+build/
+dist/
+__pycache__/
+*.py[cod]
+.DS_Store
+*.bin
+*.elf
+*.self
+*.pkg
+data/
+server.conf
+.env*
+*.key
+*.pem

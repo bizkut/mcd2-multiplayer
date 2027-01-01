@@ -1,0 +1,65 @@
+# Push a tag such as v0.9.0 to build the payload and prepare a release. It stays a draft until
+# somebody has tried the file on a PS5 and publishes it by hand.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: # only builds; the file is under "Artifacts" of the run
+permissions:
+  contents: read
+env:
+  SDK_VERSION: v0.50
+  SDK_SHA256: 2993a69e52fea04a32bf1753318fc60b3f918ab635bdf946870e7d1849557bb2
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag must match the version in the code
+        if: github.ref_type == 'tag'
+        run: grep -qxF "#define MCD_VERSION \"${GITHUB_REF_NAME#v}\"" src/mcd.h
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+      - name: Install the tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 lld-19 llvm-19 unzip
+          curl -fsSL -o sdk.zip "https://github.com/ps5-payload-dev/sdk/releases/download/$SDK_VERSION/ps5-payload-sdk.zip"
+          echo "$SDK_SHA256  sdk.zip" | sha256sum -c
+          sudo unzip -q sdk.zip -d /opt
+          rm sdk.zip
+      - name: Test
+        run: make check tunnel-check CC=clang-19
+      - name: Build
+        run: |
+          make release LLVM_CONFIG=/usr/bin/llvm-config-19
+          cd dist && sha256sum mcd2-server.elf > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mcd2-server
+          path: dist/
+          if-no-files-found: error
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mcd2-server
+          path: dist
+      - name: Draft the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<END
+          For Minecraft Dungeons II (PPSA16064) version 01.100.100. Installation: see the
+          [guide](https://github.com/$GITHUB_REPOSITORY#start).
+
+          Built from commit $GITHUB_SHA with PS5 payload SDK $SDK_VERSION. The file is under the GPLv3 or later, the source
+          code of this project under the MIT license.
+          END
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --draft --title "$GITHUB_REF_NAME" --notes-file notes.md

@@ -1,0 +1,102 @@
+# mcd2-multiplayer
+
+**The Minecraft Dungeons 2 community multiplayer server for PS5.**
+
+Play Minecraft Dungeons II online on a jailbroken PS5: with friends by party code, or with strangers through matchmaking, up to four
+players. It works without the official servers.
+
+> Unofficial project, not made or supported by Mojang, Microsoft or Sony. You need your own copy of the game. Use it at your own risk.
+
+## What you need
+
+- A jailbroken PS5 that can load payloads (`.elf` files)
+- Minecraft Dungeons II (`PPSA16064`), version **01.100.100**
+
+Tested on firmware **5.50** and **13.60**. Others may work; please tell us.
+
+## Start
+
+1. **Download** `mcd2-server.elf` from the [latest release](https://github.com/bizkut/mcd2-multiplayer/releases/latest).
+2. **Jailbreak** your PS5 as usual.
+3. **Load** `mcd2-server.elf` the way you load other payloads. A message says that mcd2-server is running.
+4. **Start the game** and wait at the title screen for the message **"The game is ready"**. It takes about half a minute.
+5. Choose **Play Online** and create a hero.
+
+The payload already knows the live community server **md2.ps5.pw**, so there is nothing to set up.
+
+You load the payload once after each restart of the PS5. It waits in the background and gets the game ready each time you start it.
+
+## Play together
+
+**With friends**
+
+1. One of you reads out the **party code** shown in the game.
+2. The others enter it.
+3. The one with the code starts a mission.
+
+Everyone needs the same version of mcd2-server.
+
+Nobody can join without the code, whatever the party settings in the game say.
+
+**With strangers**
+
+Start the matchmaking in the game. It looks for a group for about two minutes. If nobody is there, it starts a game for you that others can
+join. See who is playing right now at [md2.ps5.pw](https://md2.ps5.pw).
+
+**With different levels**
+
+You can play together at any level. The game brings everybody closer to the average of the group: a stronger hero stays a bit stronger, a
+weaker one a bit weaker. Story tasks count for a player only if the host is at the same point, so let the one who is **less far in the
+story** host. In matchmaking this is chosen for you when possible.
+
+**When the host leaves**
+
+Everybody else goes back to camp with their progress. One of them becomes the new host, and the next mission starts by itself.
+
+## Your heroes
+
+- Online heroes are saved on your own PS5, in the folder `/data/mcd2-server`. **Copy this folder now and then** as a backup.
+- The game saves about once a minute.
+- Your offline heroes are not touched. Online and offline heroes are separate.
+
+## If something does not work
+
+| Problem | What to do |
+| --- | --- |
+| No message after loading the payload | Load it again. On a PS5 that was just jailbroken, wait a few seconds first. |
+| "The game is ready" never appears | Check that the game has version 01.100.100. Close the game completely and start it again. If it still does not appear, tell us your firmware. |
+| "The game could not be made ready" | Close the game completely and start it again. |
+| "No open party has this code" | Check the code. Your friend must be online in the game. |
+| A friend cannot join | Try again, or let the friend host instead. Turning on UPnP or NAT-PMP in your router can help. |
+| Matchmaking finds nobody although others search | On a phone hotspot you only find players with a normal home connection. Use a party code instead. |
+| Error 0063 in the game | Load the payload again, and check the network connection of the PS5. |
+| "server.conf has an error" | Delete `/data/mcd2-server/server.conf`. |
+
+Still stuck? Open an [issue](https://github.com/bizkut/mcd2-multiplayer/issues) with your firmware and what you see on the screen.
+
+## Good to know
+
+- **Privacy:** players in the same game can see each other's internet address, as in many games without a central server. This includes
+  strangers from matchmaking. If you do not want that, play only with friends.
+- **Official servers:** the payload sends the game's online requests to your own console instead. Keep blocking the official servers as you do now.
+- **Playing alone** works even when our server is down.
+
+## Use another server
+
+You do not need this to play: the live community server **md2.ps5.pw** is built in.
+
+If you do not want to use md2.ps5.pw, **you have to host your own server**. It is free for small groups:
+
+1. Set it up with the guide of [mcd2-directory](https://github.com/bizkut/mcd2-directory).
+2. Copy [`server.conf.example`](server.conf.example) to your PS5 as `/data/mcd2-server/server.conf`.
+3. In this file, replace `md2.ps5.pw` in the line `tracker=` with the address of your server.
+4. Load the payload again.
+
+Everyone you want to play with must use the same server. The [other settings](docs/technical.md#settings) are in the same file.
+
+## More
+
+- [How it works, connections and settings](docs/technical.md)
+- [Build it yourself](docs/building.md)
+
+The source code is under the [MIT license](LICENSE). The finished `.elf` file is under the GPLv3; see [third-party code](THIRD_PARTY.md).
