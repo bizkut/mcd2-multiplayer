@@ -30,8 +30,14 @@ jobs:
           echo "$SDK_SHA256  sdk.zip" | sha256sum -c
           sudo unzip -q sdk.zip -d /opt
           rm sdk.zip
+      - name: A second network address for the tests
+        run: | # not the one of Docker, whose connections arrive under another address
+          sudo ip link delete docker0 || true
+          sudo ip link add second type dummy
+          sudo ip addr add 192.168.250.1/24 dev second
+          sudo ip link set second up
       - name: Test
-        run: make check tunnel-check CC=clang-19 TEST_HANDSHAKE_MS=1500
+        run: make check tunnel-check CC=clang-19 TEST_HANDSHAKE_MS=800
       - name: Build
         run: |
           make release

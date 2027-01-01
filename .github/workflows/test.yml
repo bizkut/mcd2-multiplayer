@@ -13,5 +13,11 @@ jobs:
         with:
           python-version: "3.14" # the network tests need TLS with pre-shared keys (3.13 or later)
       - run: sudo apt-get update && sudo apt-get install -y clang lld llvm
+      - name: A second network address for the tests
+        run: | # not the one of Docker, whose connections arrive under another address
+          sudo ip link delete docker0 || true
+          sudo ip link add second type dummy
+          sudo ip addr add 192.168.250.1/24 dev second
+          sudo ip link set second up
       - run: make host CC=clang
-      - run: make check CC=clang TEST_HANDSHAKE_MS=1500
+      - run: make check CC=clang TEST_HANDSHAKE_MS=800
