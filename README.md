@@ -37,6 +37,14 @@ From then on, always start the game with the launcher.
 
 You load the payload once after each restart of the PS5. It waits in the background and gets the game ready each time you start it.
 
+**With Payload Manager (pldmgr)**
+
+1. In Payload Manager open **Settings**, **Manage Sources**, **Add Source**.
+2. Enter this address and press **Add**:
+   `https://github.com/bizkut/mcd2-multiplayer/releases/latest/download/payloads.json`
+3. Install **mcd2-server** from the list. Add it to **Autoload** if you want it after every restart.
+4. **Load** it, then continue with step 4 of "by hand".
+
 The payload already knows the live community server **md2.ps5.pw**, so there is nothing to set up.
 
 ## Create an online hero
@@ -116,8 +124,8 @@ Still stuck? Open an [issue](https://github.com/bizkut/mcd2-multiplayer/issues) 
 - **Privacy:** players in the same game can see each other's internet address, as in many games without a central server. This includes
   strangers from matchmaking. If you do not want that, play only with friends.
 - **Official servers:** the payload sends the game's online requests to your own console instead. Keep blocking the official servers as you do now.
-- **Updates:** the payload installs new versions from GitHub by itself while the game is closed. Load the newest file after a restart
-  anyway, it starts faster. To switch updates off, see the [settings](docs/technical.md#settings).
+- **Updates:** the payload installs new versions from GitHub by itself while the game is closed, and keeps the
+  newest one on your PS5. It does not matter if the file you load is older. To switch updates off, see the [settings](docs/technical.md#settings).
 - **Playing alone** works even when our server is down.
 
 ## Use another server

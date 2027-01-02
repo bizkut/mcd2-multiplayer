@@ -33,4 +33,5 @@ included, and we cannot give it to you.
    Raise `MCD_PROTOCOL` only for a change that old versions cannot play with, or for a serious security hole: consoles with different
    numbers do not connect, and ask for an update. New fields in messages are no reason, because unknown ones are ignored.
 2. Push a tag with the same number: `git tag v0.9.0 && git push origin v0.9.0`.
-3. GitHub runs the tests, builds `mcd2-server.elf` and drafts a release. Download the file, try it on a PS5, and publish the draft.
+3. GitHub runs the tests, builds `mcd2-server.elf` and drafts a release. Download the file and try it on a PS5.
+4. Sign it with `tools/sign_release.sh 0.9.0 mcd2-server.elf`, otherwise no console installs it as an update. This also adds the list for Payload Manager. Then publish the draft.

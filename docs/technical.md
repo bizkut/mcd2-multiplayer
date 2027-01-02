@@ -71,6 +71,11 @@ At its start, and every six hours, the payload asks GitHub for the newest releas
 been closed for three minutes, downloads it and hands it to the payload loader (port 9021). The new payload then replaces the old
 one, as when you load it by hand. If anything goes wrong, the old one keeps running.
 
+The new version is also kept in `/data/mcd2-server` (`update.elf` and `update.note`). If you load an older file later, for example
+from a payload manager, it starts the kept version right away, also without Internet. And an older file does not replace a newer
+payload that is already running. To go back to an older version on purpose, set `update=false`. Files before 0.9.10 do not know this;
+they replace whatever runs and then update themselves.
+
 Every release carries a file `mcd2-server.update` with the version, size and hash of the payload, signed with a key that is on no
 server. The payload only installs a newer version with a valid signature, so neither GitHub nor our server can slip it another
 file. Versions before 0.9.9 cannot do this.

@@ -20,13 +20,18 @@ static int lock_fd = -1, data_fd = -1;
 static void stop_signal(int signal_number) { (void)signal_number; mcd_http_signal_stop(); }
 /* Keep this inode for the process lifetime and never unlink it. A successor
  * signals the lock holder, then must acquire the same lock before patching. */
-static int acquire_lock(void) {
+static int open_lock(void) {
     lock_fd = openat(data_fd, "server.lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600);
     if (lock_fd < 0) return -1;
     struct stat st;
     if (fstat(lock_fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() || (st.st_mode & 077)) {
         errno = EPERM; return -1;
     }
+    return 0;
+}
+static int acquire_lock(void) {
+    struct stat st;
+    if (fstat(lock_fd, &st)) return -1;
     struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET };
     int64_t deadline = mcd_deadline(15000);
     pid_t signaled = 0;
@@ -45,7 +50,8 @@ static int acquire_lock(void) {
     struct stat named;
     if (fstatat(data_fd, "server.lock", &named, AT_SYMLINK_NOFOLLOW) ||
         named.st_dev != st.st_dev || named.st_ino != st.st_ino || named.st_nlink != 1) { errno = EPERM; return -1; }
-    char text[32]; int n = snprintf(text, sizeof(text), "%ld\n", (long)getpid());
+    /* The version is for mcd_update_superseded(). */
+    char text[48]; int n = snprintf(text, sizeof(text), "%ld\n" MCD_VERSION "\n", (long)getpid());
     if (ftruncate(lock_fd, 0) || pwrite(lock_fd, text, (size_t)n, 0) != n || fsync(lock_fd)) return -1;
     return 0;
 }
@@ -88,6 +94,8 @@ int main(int argc, char **argv) {
     if (mcd_config_load(config)) { mcd_log("error", "configuration rejected"); goto done; }
     data_fd = mcd_data_open();
     if (data_fd < 0) { mcd_log("error", "data directory initialization failed: errno %d (%s)", errno, strerror(errno)); goto done; }
+    if (open_lock()) { mcd_log("error", "private server lock failed: errno %d (%s)", errno, strerror(errno)); goto done; }
+    if (mcd_update_superseded(lock_fd)) { result = 0; goto done; }
     if (acquire_lock()) { mcd_log("error", "private server lock failed: errno %d (%s)", errno, strerror(errno)); goto done; }
     if (!mcd_cfg.offline) {
         if (mcd_identity_init()) { mcd_log("error", "identity initialization failed: errno %d (%s)", errno, strerror(errno)); goto done; }

@@ -8,7 +8,7 @@
 #include "cJSON.h"
 
 #define MCD_NAME "mcd2-server"
-#define MCD_VERSION "0.9.9"
+#define MCD_VERSION "0.9.10"
 #define MCD_PORT 8092
 #define MCD_PROTOCOL 2 /* between consoles and with the server; raise it when old versions would misbehave */
 #define MCD_ID_CAP 80
